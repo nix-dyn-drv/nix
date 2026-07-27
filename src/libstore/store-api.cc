@@ -1214,6 +1214,25 @@ Derivation Store::derivationFromPath(const StorePath & drvPath)
 
 static Derivation readDerivationCommon(Store & store, const StorePath & drvPath, bool requireValidPath)
 {
+    /* PROTOTYPE (NIX_PROTO_DRV_CACHE=1, default off): build-scoped
+       parsed-derivation cache. Both queryStaticPartialDerivationOutputMap and
+       resolveDerivation funnel through here, and deepQueryPartialDerivationOutput
+       calls queryStatic first on *every* call — so without caching, a shared
+       producer derivation is re-read and re-parsed once per referencing edge.
+       Profiled on a 3-level dynamic dispatch: parseString/printString/sha256
+       dominate the resolution crawl. A .drv's contents are immutable for a given
+       store path, so caching the parse by drvPath is sound. Gated to the
+       invalid-read path (the hot one) so readDerivation's validity guarantee is
+       untouched; thread_local, positive results only. Port of res-fix-lean
+       d2dc977c4. */
+    static const bool drvCacheOn = getEnv("NIX_PROTO_DRV_CACHE").value_or("") == "1";
+    static thread_local std::unordered_map<StorePath, Derivation> drvCache;
+    if (drvCacheOn && !requireValidPath) {
+        auto it = drvCache.find(drvPath);
+        if (it != drvCache.end())
+            return it->second;
+    }
+
     auto accessor = store.requireStoreObjectAccessor(drvPath, requireValidPath);
     auto contents = accessor->readFile(CanonPath::root);
 
@@ -1222,7 +1241,10 @@ static Derivation readDerivationCommon(Store & store, const StorePath & drvPath,
         if (contents.empty())
             throw FormatError("file is empty (possible filesystem corruption)");
 
-        return derivation::parse(store, std::move(contents), Derivation::nameFromPath(drvPath));
+        auto drv = derivation::parse(store, std::move(contents), Derivation::nameFromPath(drvPath));
+        if (drvCacheOn && !requireValidPath)
+            drvCache.emplace(drvPath, drv);
+        return drv;
     } catch (FormatError & e) {
         throw Error("error parsing derivation '%s': %s", store.printStorePath(drvPath), e.message());
     }
@@ -1281,27 +1303,10 @@ std::shared_ptr<const Derivation> Store::readDerivationCached(const StorePath & 
 
 Derivation Store::readInvalidDerivation(const StorePath & drvPath)
 {
-    /* NIX_PROTO_DRV_CACHE=1 (default off): serve the RESOLUTION CRAWL's reads
-       from the same LRU `readDerivationCached` uses. This path deliberately
-       skips the validity check, and validity is the ONLY semantic difference
-       between the two read paths — a .drv's contents are immutable for its
-       (content-addressed) store path, so a parse cached by either path is
-       correct for both. Hits still pay one Derivation copy at this by-value
-       boundary; the parse (ATerm) is the expensive half. The recursive
-       outputOf resolution reads ~1 drv per edge per invocation, which made
-       trampoline resolution the top readDerivation caller in the leaf
-       profile — that is the caller this exists for. Off by default so the
-       uncached path stays available as the stress-test baseline. */
-    static const bool cacheInvalidReads = getEnv("NIX_PROTO_DRV_CACHE").value_or("") == "1";
-    if (cacheInvalidReads && drvCache) {
-        if (auto cached = drvCache->lock()->get(drvPath)) {
-            NIX_PROTO_COUNT(readDrvCacheHit);
-            return Derivation(**cached);
-        }
-        auto drv = std::make_shared<const Derivation>(readDerivationCommon(*this, drvPath, false));
-        drvCache->lock()->upsert(drvPath, drv);
-        return Derivation(*drv);
-    }
+    /* NIX_PROTO_DRV_CACHE=1 is honoured INSIDE readDerivationCommon (the
+       deeper funnel — queryStaticPartialDerivationOutputMap reaches it
+       without passing through here), not at this wrapper: two caches on one
+       env var would double the memory for zero extra hits. */
     return readDerivationCommon(*this, drvPath, false);
 }
 

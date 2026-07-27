@@ -2,6 +2,7 @@
 #include "nix/store/derivations.hh"
 #include "nix/store/realisation.hh"
 #include "nix/util/util.hh"
+#include "nix/util/environment-variables.hh"
 
 #include <boost/unordered/unordered_flat_map.hpp>
 
@@ -29,6 +30,21 @@ namespace {
 using ResolveEntry = std::shared_ptr<const std::pair<Derivation, StorePath>>;
 
 using ResolveCache = boost::unordered_flat_map<StorePath, ResolveEntry>;
+
+/* PROTOTYPE (NIX_PROTO_RESOLVE_CACHE): process-scoped resolution cache — see
+   the use site in resolveDerivation. thread_local avoids a lock; resolution
+   runs on the build thread so sharing is effectively full. */
+static bool protoResolveCacheEnabled()
+{
+    static const bool enabled = getEnv("NIX_PROTO_RESOLVE_CACHE").value_or("") == "1";
+    return enabled;
+}
+
+static ResolveCache & protoBuildScopedResolveCache()
+{
+    static thread_local ResolveCache cache;
+    return cache;
+}
 
 /**
  * Cache mapping a resolved derivation output to its realisation output path.
@@ -99,6 +115,26 @@ static ResolveEntry resolveDerivation(
     if (it != cache.end())
         return it->second;
 
+    /* PROTOTYPE (NIX_PROTO_RESOLVE_CACHE=1, default off): build-scoped
+       resolution memoization. The `cache` above is stack-local to each
+       top-level entry point, so it kills the intra-call exponential but gives
+       zero cross-edge sharing: in a large dynamic dispatch every edge's
+       outputOf opens a fresh call with an empty cache, so each shared producer
+       is re-read, re-resolved and re-computeStorePath'd once per referencing
+       edge. Hoisting it to process scope makes a unique unresolved drvPath
+       resolve at most once. Only fully-resolved entries are stored (see the
+       shouldResolve guard below) — an attempt made before a drv's inputs are
+       realised must not poison the shared cache. Port of res-fix-lean
+       2e59f6eb3. */
+    if (protoResolveCacheEnabled()) {
+        auto & shared = protoBuildScopedResolveCache();
+        auto sit = shared.find(drvPath);
+        if (sit != shared.end()) {
+            cache.emplace(drvPath, sit->second);
+            return sit->second;
+        }
+    }
+
     auto & evalStore = evalStore_ ? *evalStore_ : store;
 
     Derivation drv = evalStore.readInvalidDerivation(drvPath);
@@ -130,11 +166,12 @@ static ResolveEntry resolveDerivation(
     const bool shareable = !shouldResolve(drv);
     auto result = std::make_shared<const std::pair<Derivation, StorePath>>(std::move(drv), std::move(resolvedDrvPath));
     cache.emplace(drvPath, result);
-    /* `shareable` (fully-resolved results only) is what the build-scoped
-       cross-call resolve cache keys on; that lever is not on this branch, so
-       the flag is read here only to keep the moved-from-read hazard documented
-       at its source. */
-    (void) shareable;
+    /* Only share fully-resolved results across calls (see above). NOT
+       `!drv.shouldResolve()` as in the original port — `drv` was just moved
+       into `result`, which is exactly the moved-from hazard the `shareable`
+       flag above exists to avoid. */
+    if (protoResolveCacheEnabled() && shareable)
+        protoBuildScopedResolveCache().emplace(drvPath, result);
     return result;
 }
 
