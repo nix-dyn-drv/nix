@@ -16,8 +16,87 @@
 #include "nix/util/json-utils.hh"
 
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <fstream>
+#include <mutex>
 
 namespace nix {
+
+/* PROTOTYPE (NIX_PROTO_RESOLVE_GOAL_MEMO=1): memo for the GOAL-ENGINE-side
+   resolveDerivedPath(SingleDerivedPath). Port of pr15793's misc.cc lever, which
+   was never carried to the master port — measured there at ~40% synth / ~45%
+   real-RocksDB no-op resolution.
+
+   What it does NOT do: the walk stays O(N). The goal engine must still visit
+   every edge, because resolving a CA derivation's output path requires
+   resolving its inputs all the way down. This makes each visit a hash lookup
+   instead of a .drv read; it does not let anything skip a subtree. Measured
+   here: 146 us/edge of pure resolution on the per-edge llvm plan.
+
+   SOUND: the key's leaf drvPaths are content-addressed, so any change in the
+   producing graph changes the key => auto-invalidation. Resolution is a
+   deterministic function of an immutable (CA) graph. Stale entries self-heal:
+   an entry is only trusted when the path it names is valid IN THIS STORE.
+
+   PERSISTENCE DIFFERS FROM THE FORK ON PURPOSE. The fork defaulted the backing
+   file to /tmp/nix-rdp-memo, i.e. shared across every run on the box. That
+   silently makes a "cold" benchmark warm — the first thing a fresh-store cold
+   build would do is find entries from a previous run. Correctness survives (the
+   isValidPath check drops them) but the numbers do not. Here persistence is
+   OPT-IN: memory-only unless NIX_PROTO_RESOLVE_GOAL_MEMO_FILE names a file, and
+   the harness points that inside the run store so it cannot cross runs. */
+namespace {
+std::mutex g_rdpMemoMx;
+std::unordered_map<std::string, std::string> g_rdpMemo;
+bool g_rdpMemoLoaded = false;
+std::atomic<bool> g_rdpMemoDirty{false};
+
+bool rdpMemoOn()
+{
+    static const bool v = getEnv("NIX_PROTO_RESOLVE_GOAL_MEMO").value_or("") == "1";
+    return v;
+}
+
+/** Empty => memory-only for this process (see the note above). */
+std::string rdpMemoPath()
+{
+    static const std::string p = getEnv("NIX_PROTO_RESOLVE_GOAL_MEMO_FILE").value_or("");
+    return p;
+}
+
+void rdpMemoFlush()
+{
+    if (rdpMemoPath().empty() || !g_rdpMemoDirty.load())
+        return;
+    std::lock_guard<std::mutex> lk(g_rdpMemoMx);
+    auto tmp = rdpMemoPath() + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        for (auto & [k, v] : g_rdpMemo)
+            f << k << '\t' << v << '\n';
+    }
+    std::rename(tmp.c_str(), rdpMemoPath().c_str());
+    g_rdpMemoDirty.store(false);
+}
+
+/** Caller must hold g_rdpMemoMx. */
+void rdpMemoLoad()
+{
+    if (g_rdpMemoLoaded)
+        return;
+    g_rdpMemoLoaded = true;
+    if (rdpMemoPath().empty())
+        return;
+    std::ifstream f(rdpMemoPath(), std::ios::binary);
+    std::string line;
+    while (std::getline(f, line)) {
+        auto tab = line.find('\t');
+        if (tab == std::string::npos)
+            continue;
+        g_rdpMemo.emplace(line.substr(0, tab), line.substr(tab + 1));
+    }
+    std::atexit(rdpMemoFlush);
+}
+} // namespace
 
 void Store::computeFSClosure(
     const StorePathSet & startPaths,
@@ -393,10 +472,38 @@ StorePath resolveDerivedPath(Store & store, const SingleDerivedPath & req, Store
             [&](const SingleDerivedPath::Opaque & bo) { return bo.path; },
             [&](const SingleDerivedPath::Built & bfd) {
                 NIX_PROTO_COUNT(resolveSingleBuilt);
+                std::string key;
+                if (rdpMemoOn()) {
+                    key = req.to_string(store);
+                    std::optional<std::string> cached;
+                    {
+                        std::lock_guard<std::mutex> lk(g_rdpMemoMx);
+                        rdpMemoLoad();
+                        if (auto it = g_rdpMemo.find(key); it != g_rdpMemo.end())
+                            cached = it->second;
+                    }
+                    if (cached) {
+                        auto p = store.parseStorePath(*cached);
+                        /* Only trust the memo if the resolved path is actually
+                           present in THIS store — otherwise the producer chain
+                           has not been built here yet, so fall through to the
+                           real resolve and let the caller build it. */
+                        if (store.isValidPath(p))
+                            return p;
+                        std::lock_guard<std::mutex> lk(g_rdpMemoMx);
+                        g_rdpMemo.erase(key);
+                    }
+                }
+
                 auto drvPath = resolveDerivedPath(store, *bfd.drvPath, evalStore_);
                 auto outPath = deepQueryPartialDerivationOutput(store, drvPath, bfd.output, evalStore_);
                 if (!outPath)
                     throw MissingRealisation(store, *bfd.drvPath, drvPath, bfd.output);
+                if (rdpMemoOn()) {
+                    std::lock_guard<std::mutex> lk(g_rdpMemoMx);
+                    g_rdpMemo.emplace(std::move(key), store.printStorePath(*outPath));
+                    g_rdpMemoDirty.store(true);
+                }
                 return *outPath;
             },
         },
