@@ -14,7 +14,21 @@ namespace {
  * pair. Shared across a single top-level resolution call to prevent exponential
  * re-traversal of the closure when many derivations share the same dependencies.
  */
-using ResolveCache = boost::unordered_flat_map<StorePath, std::pair<Derivation, StorePath>>;
+/* Held behind a shared_ptr rather than by value. `resolveDerivation` used to
+   return `std::pair<Derivation, StorePath>` BY VALUE, so every call — including
+   every cache HIT — deep-copied a Derivation. On a real LLVM leaf incremental
+   that copy was 23.2% of the whole run (DerivationT copy ctor inclusive, with
+   operator new[] 19.2%), because the derivations being copied carry ~1800
+   inputs each and the recursive walk hits the cache once per input.
+
+   Why a shared_ptr and not a const reference into the map: this is an
+   open-addressing (flat) map, so any insertion can rehash and invalidate
+   references — and resolveDerivation inserts while its callers up the recursion
+   still hold what they got back. Heap-stable ownership is what makes returning
+   a non-copy safe here. */
+using ResolveEntry = std::shared_ptr<const std::pair<Derivation, StorePath>>;
+
+using ResolveCache = boost::unordered_flat_map<StorePath, ResolveEntry>;
 
 /**
  * Cache mapping a resolved derivation output to its realisation output path.
@@ -73,7 +87,7 @@ static std::optional<StorePath> resolveSingleDerivedPath(
  *
  * @param queryRealisation must already be initialized (not empty)
  */
-static std::pair<Derivation, StorePath> resolveDerivation(
+static ResolveEntry resolveDerivation(
     Store & store,
     const StorePath & drvPath,
     Store * evalStore_,
@@ -110,8 +124,17 @@ static std::pair<Derivation, StorePath> resolveDerivation(
     }
 
     auto resolvedDrvPath = computeStorePath(store, drv);
-    auto result = std::make_pair(drv, resolvedDrvPath);
+    /* Read `shouldResolve` BEFORE handing `drv` to the entry: the pair now takes
+       ownership by move, so the old post-hoc `!shouldResolve(drv)` check would
+       be reading a moved-from derivation. */
+    const bool shareable = !shouldResolve(drv);
+    auto result = std::make_shared<const std::pair<Derivation, StorePath>>(std::move(drv), std::move(resolvedDrvPath));
     cache.emplace(drvPath, result);
+    /* `shareable` (fully-resolved results only) is what the build-scoped
+       cross-call resolve cache keys on; that lever is not on this branch, so
+       the flag is read here only to keep the moved-from-read hazard documented
+       at its source. */
+    (void) shareable;
     return result;
 }
 
@@ -165,7 +188,9 @@ static std::optional<StorePath> deepQueryPartialDerivationOutputImpl(
     if (staticResult || !experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
         return staticResult;
 
-    auto [drv, resolvedDrvPath] = resolveDerivation(store, drvPath, evalStore_, queryRealisation, cache, resCache);
+    auto entry = resolveDerivation(store, drvPath, evalStore_, queryRealisation, cache, resCache);
+    const auto & drv = entry->first;
+    const auto & resolvedDrvPath = entry->second;
 
     if (drv.outputs.count(outputName) == 0)
         throw Error("derivation '%s' does not have an output named '%s'", store.printStorePath(drvPath), outputName);
@@ -209,8 +234,8 @@ std::map<std::string, std::optional<StorePath>> deepQueryPartialDerivationOutput
 
     ResolveCache cache;
     RealisationCache resCache;
-    auto [drv, resolvedDrvPath] = resolveDerivation(store, drvPath, evalStore_, queryRealisation, cache, resCache);
-    queryPartialDerivationOutputMapCA(store, resolvedDrvPath, drv, outputs, queryRealisation, resCache);
+    auto entry = resolveDerivation(store, drvPath, evalStore_, queryRealisation, cache, resCache);
+    queryPartialDerivationOutputMapCA(store, entry->second, entry->first, outputs, queryRealisation, resCache);
 
     return outputs;
 }
