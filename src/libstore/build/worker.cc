@@ -217,9 +217,17 @@ void Worker::removeGoal(GoalPtr goal)
     } else if (auto subGoal = std::dynamic_pointer_cast<DrvOutputSubstitutionGoal>(goal)) {
         drvOutputSubstitutionGoals.erase(subGoal->id);
     } else if (auto subGoal = std::dynamic_pointer_cast<BuildTraceTrampolineGoal>(goal)) {
-        nix::removeGoal(subGoal, buildTraceTrampolineGoals.map);
+        buildTraceTrampolineGoals.removeSlot(subGoal->id, [&](auto & node) {
+            if (node.value.lock() == subGoal)
+                node.value.reset();
+            return !node.value.expired();
+        });
     } else if (auto subGoal = std::dynamic_pointer_cast<DerivedOutputGoal>(goal)) {
-        nix::removeGoal(subGoal, derivedOutputGoals.map);
+        derivedOutputGoals.removeSlot(subGoal->id, [&](auto & node) {
+            if (node.value.lock() == subGoal)
+                node.value.reset();
+            return !node.value.expired();
+        });
     } else {
         unreachable();
     }

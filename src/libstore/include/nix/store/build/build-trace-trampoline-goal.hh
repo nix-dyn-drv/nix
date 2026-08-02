@@ -21,6 +21,8 @@ class DrvOutputSubstitutionGoal;
  */
 class BuildTraceTrampolineGoal : public Goal
 {
+    friend class Worker;
+
     /**
      * The output deriving path we're trying to resolve.
      * This can be nested (dynamic derivations).

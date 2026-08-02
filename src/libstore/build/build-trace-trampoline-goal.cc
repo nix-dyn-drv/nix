@@ -58,14 +58,19 @@ Goal::Co BuildTraceTrampolineGoal::init()
             co_return amDone(nrNoSubstituters > 0 ? ecNoSubstituters : ecFailed);
         }
 
+        assert(g->outputInfo);
         id2.drvPath = g->outputInfo->outPath;
     }
 
     trace("have concrete drv path");
 
-    /* If the realisation already exists, we're done */
-    if ((outputInfo = worker.store.queryRealisation(id2))) {
-        co_return amDone(ecSuccess);
+    /* If the realisation already exists (and its output is still valid), we're done */
+    if (auto r = worker.store.queryRealisation(id2)) {
+        if (worker.store.isValidPath(r->outPath)) {
+            outputInfo = r;
+            co_return amDone(ecSuccess);
+        }
+        /* Stale build-trace entry (output no longer valid); fall through. */
     }
 
     /**
@@ -84,7 +89,7 @@ Goal::Co BuildTraceTrampolineGoal::init()
     /* If we have the derivation, and the derivation has statically-known output paths */
     if (drvOpt) {
         auto & drv = *drvOpt;
-        auto os = drv.outputsAndOptPaths(worker.store);
+        auto os = outputsAndOptPaths(drv, worker.store);
         /* Mark what we now know */
         drvIsResolved = drv.inputs.drvs.map.empty();
         if (auto * p = get(os, id2.outputName)) {

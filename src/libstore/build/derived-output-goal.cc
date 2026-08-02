@@ -41,7 +41,7 @@ Goal::Co DerivedOutputGoal::init()
         for (auto * drvStore : {&worker.evalStore, &worker.store}) {
             if (drvStore->isValidPath(opaque->path)) {
                 auto drv = drvStore->readDerivation(opaque->path);
-                auto outputs = drv.outputsAndOptPaths(worker.store);
+                auto outputs = outputsAndOptPaths(drv, worker.store);
                 if (auto * output = get(outputs, id.output)) {
                     if (output->second) {
                         /* Output path is statically known (input-addressed).
@@ -54,7 +54,7 @@ Goal::Co DerivedOutputGoal::init()
                         /* Input-addressed, but output doesn't exist. Build it. */
                         trace("input-addressed derivation, skipping build trace");
                         usesBuildTrace = false;
-                    } else if (drv.type().isImpure()) {
+                    } else if (type(drv).isImpure()) {
                         /* Impure derivation without static output path.
                            Check local realisation database directly. */
                         auto outputId = DrvOutput{opaque->path, id.output};

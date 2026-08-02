@@ -16,6 +16,8 @@ class Worker;
  */
 class DerivedOutputGoal : public Goal
 {
+    friend class Worker;
+
     /**
      * The output deriving path we're trying to realise.
      * This can be nested (dynamic derivations).
