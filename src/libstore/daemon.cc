@@ -12,6 +12,7 @@
 #include "nix/store/gc-store.hh"
 #include "nix/store/log-store.hh"
 #include "nix/store/indirect-root-store.hh"
+#include "nix/store/local-store.hh"
 #include "nix/store/remote-store.hh"
 #include "nix/store/path-with-outputs.hh"
 #include "nix/util/finally.hh"
@@ -345,10 +346,14 @@ static void performOp(
     } else {
         // Operations designed only for the experimental builder-rpc-v0 should never be exposed outside
         // derivaitons that use it.
-        // AddToStoreScanning is still acceptable in ordinary recursive derivations, though.
+        // AddToStoreScanning is still acceptable in ordinary recursive derivations, though,
+        // and for TRUSTED clients on ordinary connections: reference scanning reveals nothing
+        // a trusted client cannot already query, and an external orchestrator (a trusted
+        // daemon client) needs it to register state that references the outputs it realised.
         // Throw the same error we do when using an unknown operation.
         if (op == WorkerProto::Op::SubmitOutput
-            || (op == WorkerProto::Op::AddToStoreScanning && recursive == daemon::RecursiveFlag::NotRecursive)) {
+            || (op == WorkerProto::Op::AddToStoreScanning && recursive == daemon::RecursiveFlag::NotRecursive
+                && trusted != Trusted)) {
             throw Error("invalid operation %1%", op);
         }
     }
@@ -1063,9 +1068,36 @@ static void performOp(
         if (!conn.protoVersion.features.contains(WorkerProto::featureAddToStoreScanning))
             throw Error("Adding to store with scanning was requested, but not supported in negotiated protocol");
 
-        if (recursive == daemon::RecursiveFlag::NotRecursive)
+        if (recursive == daemon::RecursiveFlag::NotRecursive && trusted != Trusted)
             throw Error(
-                "AddToStoreScanning only valid within derivation with `builder-rpc-v0` or `recursive-nix` feature");
+                "AddToStoreScanning only valid within derivation with `builder-rpc-v0` or `recursive-nix` feature, "
+                "or for a trusted client");
+
+        if (recursive == daemon::RecursiveFlag::NotRecursive) {
+            // Trusted client on an ordinary connection (gated above): same
+            // semantics as RestrictedStore::addToStoreScanning, minus the
+            // goal dependency (there is no enclosing build to attach to).
+            logger->startWork();
+            auto pathInfo = [&]() {
+                auto [contentAddressMethod, hashAlgo] = ContentAddressMethod::parseWithAlgo(camStr);
+                FramedSource source(conn.from);
+                FileSerialisationMethod dumpMethod = contentAddressMethod.getFileSerialisationMethod();
+                auto path = require<LocalStore>(*store).addToStoreFromDump(
+                    source,
+                    name,
+                    dumpMethod,
+                    contentAddressMethod,
+                    hashAlgo,
+                    store->queryAllValidPaths(),
+                    RepairFlag::NoRepair,
+                    true);
+                return store->queryPathInfo(path);
+            }();
+            logger->stopWork();
+
+            WorkerProto::Serialise<ValidPathInfo>::write(*store, wconn, *pathInfo);
+            break;
+        }
 
         auto & submitStore = require<SubmitStore>(*store);
 
@@ -1146,6 +1178,9 @@ void processConnection(
         localVersion.features.insert(std::string{WorkerProto::featureAddToStoreScanning});
     } else {
         localVersion = WorkerProto::latest;
+        // Advertised on ordinary connections too; performOp() still rejects the
+        // scanning op unless the client is trusted.
+        localVersion.features.insert(std::string{WorkerProto::featureAddToStoreScanning});
     }
 
     WorkerProto::BasicServerConnection conn;
