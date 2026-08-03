@@ -235,6 +235,16 @@ struct ExternalBuilder
     StringSet systems;
     std::filesystem::path program;
     std::vector<std::string> args;
+    /**
+     * Optional selection refinement: when non-empty, this entry only matches
+     * derivations whose `requiredSystemFeatures` contain ALL of these
+     * features. Lets specific derivations opt in to an external builder
+     * (e.g. `requiredSystemFeatures = ["my-orchestrator"]`) without
+     * dedicating a fake system type to it, and without capturing every build
+     * of a real system. Empty (the default) preserves the systems-only
+     * matching behavior.
+     */
+    StringSet requiredSystemFeatures;
 };
 
 struct DerivationBuilderDeleter

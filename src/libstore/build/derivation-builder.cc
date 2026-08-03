@@ -11,6 +11,9 @@ nix::ExternalBuilder adl_serializer<nix::ExternalBuilder>::from_json(const json 
         .systems = valueAt(obj, "systems"),
         .program = valueAt(obj, "program"),
         .args = valueAt(obj, "args"),
+        .requiredSystemFeatures = obj.contains("requiredSystemFeatures")
+                                      ? static_cast<StringSet>(valueAt(obj, "requiredSystemFeatures"))
+                                      : StringSet{},
     };
 }
 
@@ -20,6 +23,7 @@ void adl_serializer<nix::ExternalBuilder>::to_json(json & json, const nix::Exter
         {"systems", eb.systems},
         {"program", eb.program},
         {"args", eb.args},
+        {"requiredSystemFeatures", eb.requiredSystemFeatures},
     };
 }
 

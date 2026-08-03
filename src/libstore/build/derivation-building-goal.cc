@@ -356,7 +356,8 @@ Goal::Co DerivationBuildingGoal::tryToBuild(StorePathSet inputPaths)
          * use that. If there is not, then check if we can do a "true" local
          * build.
          */
-        auto * ext = settings.getLocalSettings().findExternalDerivationBuilderIfSupported(*drv);
+        auto * ext = settings.getLocalSettings().findExternalDerivationBuilderIfSupported(
+            *drv, drvOptions.getRequiredSystemFeatures(*drv));
 
         if (ext)
             return LocalBuildCapability{*localStoreP, ext};

@@ -279,10 +279,21 @@ bool Settings::isWSL1()
 #endif
 }
 
-const ExternalBuilder * LocalSettings::findExternalDerivationBuilderIfSupported(const BasicDerivation & drv)
+const ExternalBuilder *
+LocalSettings::findExternalDerivationBuilderIfSupported(const BasicDerivation & drv, const StringSet & requiredSystemFeatures)
 {
     if (auto it = std::ranges::find_if(
-            externalBuilders.get(), [&](const auto & handler) { return handler.systems.contains(drv.platform); });
+            externalBuilders.get(),
+            [&](const auto & handler) {
+                if (!handler.systems.contains(drv.platform))
+                    return false;
+                /* Feature-refined entries only match derivations that REQUIRE
+                   every listed feature — drv-level opt-in without a dedicated
+                   system type. Empty = systems-only matching (compat). */
+                return std::ranges::all_of(handler.requiredSystemFeatures, [&](const std::string & f) {
+                    return requiredSystemFeatures.count(f) > 0;
+                });
+            });
         it != externalBuilders.get().end())
         return &*it;
     return nullptr;
