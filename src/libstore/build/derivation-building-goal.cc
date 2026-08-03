@@ -203,7 +203,51 @@ Goal::Co DerivationBuildingGoal::gaveUpOnSubstitution()
     /* Determine the full set of input paths. */
 
     StorePathSet inputPaths;
-    worker.store.computeFSClosure(drv->inputs, inputPaths);
+    {
+        /* NIX_PROTO_CLOSURE_MEMO=1: memoize closures PER ROOT. Store paths are
+           immutable and CA closures never change, so a root's closure can be
+           computed once per daemon child and reused — toolchain roots repeat
+           across every goal, and header-farm roots (~400 refs each) repeat
+           across all their dependents. NIX_PROTO_CLOSURE_STATS=1 reports the
+           aggregate cost every 200 goals (attribution for the farm-refs cold
+           regression). */
+        static bool memoOn = getEnv("NIX_PROTO_CLOSURE_MEMO").value_or("") == "1";
+        static bool statsOn = getEnv("NIX_PROTO_CLOSURE_STATS").value_or("") == "1";
+        static std::atomic<uint64_t> closureNs{0};
+        static std::atomic<uint64_t> closureGoals{0};
+        auto t0 = std::chrono::steady_clock::now();
+        if (memoOn) {
+            static Sync<std::map<StorePath, StorePathSet>> closureMemo;
+            for (auto & root : drv->inputs) {
+                {
+                    auto memo(closureMemo.lock());
+                    auto it = memo->find(root);
+                    if (it != memo->end()) {
+                        inputPaths.insert(it->second.begin(), it->second.end());
+                        continue;
+                    }
+                }
+                StorePathSet c;
+                worker.store.computeFSClosure(root, c);
+                inputPaths.insert(c.begin(), c.end());
+                closureMemo.lock()->emplace(root, std::move(c));
+            }
+        } else {
+            worker.store.computeFSClosure(drv->inputs, inputPaths);
+        }
+        if (statsOn) {
+            closureNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+            auto n = ++closureGoals;
+            if (n % 200 == 0)
+                printError(
+                    "closure-stats: %d goals, %d ms total input-closure time (memo=%d)",
+                    n,
+                    closureNs.load() / 1000000,
+                    memoOn ? 1 : 0);
+        }
+    }
 
     debug("added input paths %s", concatMapStringsSep(", ", inputPaths, [&](auto & p) {
               return "'" + worker.store.printStorePath(p) + "'";

@@ -60,7 +60,12 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
         json.emplace("storeDir", store.storeDir);
         json.emplace("realStoreDir", store.config->realStoreDir.get());
         json.emplace("system", drv.platform);
-        {
+        /* NIX_PROTO_EXTB_LEAN_MANIFEST=1: omit inputPaths from build.json.
+           The closure can be ~900 paths per build with header-farm inputs and
+           the nix-ninja shim never reads the field; serializing it is pure
+           overhead on every build. */
+        static bool leanManifest = getEnv("NIX_PROTO_EXTB_LEAN_MANIFEST").value_or("") == "1";
+        if (!leanManifest) {
             auto l = nlohmann::json::array();
             for (auto & i : inputPaths)
                 l.push_back(store.printStorePath(i));
