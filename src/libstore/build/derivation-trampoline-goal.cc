@@ -1,5 +1,7 @@
 #include "nix/store/build/derivation-trampoline-goal.hh"
+#include "nix/util/environment-variables.hh"
 #include "nix/store/build/worker.hh"
+#include "nix/store/build/derived-output-goal.hh"
 #include "nix/store/derivations.hh"
 
 #include <ranges>
@@ -70,11 +72,42 @@ Goal::Co DerivationTrampolineGoal::init()
 {
     trace("need to load derivation from file");
 
+    /* PROTOTYPE (NIX_PROTO_TRAMP_DOGOAL=1, default off): resolve a dynamic
+       drvReq through the worker-cached DerivedOutputGoal (#14833) instead of
+       the eager recursive resolveDerivedPath probe + producer build + re-
+       resolve triple. The goal is cached per (drv, output) worker-wide, so N
+       consumers of one producer share ONE resolution; it consults the build
+       trace first and falls back to building only on a miss. This is the
+       wiring #14833's machinery was built for. */
+    static const bool doGoal = getEnv("NIX_PROTO_TRAMP_DOGOAL").value_or("") == "1";
+    std::optional<StorePath> doGoalDrvPath;
+    if (doGoal && buildMode == bmNormal) {
+        if (auto * built = std::get_if<SingleDerivedPath::Built>(&drvReq->raw())) {
+            auto g = worker.makeDerivedOutputGoal(*built, bmNormal);
+            co_await await(Goals{upcast_goal(g)});
+            if (nrFailed != 0 || !g->outputPath) {
+                co_return doneFailure(
+                    ecFailed,
+                    BuildResult::Failure{{
+                        .status = BuildResult::Failure::DependencyFailed,
+                        .msg = HintFmt("failed to obtain derivation of '%s'", drvReq->to_string(worker.store)),
+                    }});
+            }
+            doGoalDrvPath = *g->outputPath;
+            trace(
+                fmt("resolved drv '%s' for '%s' via derived-output goal",
+                    worker.store.printStorePath(*doGoalDrvPath),
+                    drvReq->to_string(worker.store)));
+        }
+    }
+
     /* The first thing to do is to make sure that the derivation
        exists.  If it doesn't, it may be built from another derivation,
        or merely substituted. We can make goal to get it and not worry
        about which method it takes to get the derivation. */
-    if (auto optDrvPath = [this]() -> std::optional<StorePath> {
+    if (doGoalDrvPath) {
+        /* Already resolved (and produced if necessary) above. */
+    } else if (auto optDrvPath = [this]() -> std::optional<StorePath> {
             if (buildMode != bmNormal)
                 return std::nullopt;
 
@@ -108,7 +141,7 @@ Goal::Co DerivationTrampolineGoal::init()
             }});
     }
 
-    StorePath drvPath = resolveDerivedPath(worker.store, *drvReq);
+    StorePath drvPath = doGoalDrvPath ? *doGoalDrvPath : resolveDerivedPath(worker.store, *drvReq);
 
     /* `drvPath' should already be a root, but let's be on the safe
        side: if the user forgot to make it a root, we wouldn't want
