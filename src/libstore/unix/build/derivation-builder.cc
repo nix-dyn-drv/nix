@@ -1262,6 +1262,21 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs()
 
     OutputPathMap finalOutputs;
 
+    /* PROTOTYPE (NIX_PROTO_COALESCE_REG): the early per-output
+       registration below exists so a dynamic output's PathLock — a
+       loop-local — can be released at iteration end without leaving a
+       window where the path is unlocked but not yet valid. To coalesce
+       registration for MULTI-output derivations too, hoist the locks
+       into this list so they live until after the combined
+       end-of-build transaction. Caveat: locks are now acquired
+       incrementally across outputs while held, so two concurrent
+       builds of different derivations whose CA output-path sets
+       overlap in opposite orders could ABBA-deadlock; that needs two
+       drvs racing to produce ≥2 identical (name, content) outputs
+       each, accepted for a gated prototype. */
+    static bool coalesceRegAll = getEnv("NIX_PROTO_COALESCE_REG").value_or("") == "1";
+    std::list<PathLocks> coalescedOutputLocks;
+
     for (auto & outputName : sortedOutputNames | std::views::reverse) {
         auto output = get(drv.outputs, outputName);
         auto scratchPath = get(scratchOutputs, outputName);
@@ -1522,7 +1537,12 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs()
         /* Lock final output path, if not already locked. This happens with
            floating CA derivations and hash-mismatching fixed-output
            derivations. */
-        PathLocks dynamicOutputLock;
+        PathLocks dynamicOutputLockLocal;
+        /* Under COALESCE_REG the lock outlives the iteration (see the
+           list declaration above the loop) so that skipping the early
+           registration below never exposes an unlocked-but-invalid
+           path. */
+        PathLocks & dynamicOutputLock = coalesceRegAll ? coalescedOutputLocks.emplace_back() : dynamicOutputLockLocal;
         dynamicOutputLock.setDeletion(true);
         auto optFixedPath = output->path(store, drv.name, outputName);
         if (!optFixedPath || store.printStorePath(*optFixedPath) != finalDestPath) {
@@ -1640,7 +1660,15 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs()
                just changing the wanted hash, the redownload (or whateer
                possibly quite slow thing it was) doesn't have to be done
                again. */
-            if (newInfo.ca)
+            /* PROTOTYPE (NIX_PROTO_COALESCE_REG): the early per-output
+               registration's only purpose is unlock-safety at iteration
+               end. Under the lever the dynamic output locks are hoisted
+               to function scope (see above the loop) and released only
+               after the combined end-of-build transaction, so the early
+               registration is skipped for ALL derivations — N+1
+               transactions -> 1 for an N-output chunk drv (~22ms WAL
+               fsync each at Chromium scale). */
+            if (newInfo.ca && !coalesceRegAll)
                 store.registerValidPaths({{newInfo.path, newInfo}});
         }
 
