@@ -5,6 +5,8 @@
 #include "nix/store/derivations.hh"
 #include "nix/util/util.hh"
 
+#include <algorithm>
+
 namespace nix {
 
 BuildTraceTrampolineGoal::BuildTraceTrampolineGoal(const SingleDerivedPath::Built & id, Worker & worker)
@@ -90,8 +92,13 @@ Goal::Co BuildTraceTrampolineGoal::init()
     if (drvOpt) {
         auto & drv = *drvOpt;
         auto os = outputsAndOptPaths(drv, worker.store);
-        /* Mark what we now know */
-        drvIsResolved = drv.inputs.drvs.map.empty();
+        /* Mark what we now know. "Resolved" means no input is itself a
+           derivation output; with #16259's flat `inputs` that is a direct
+           scan, where before it the predicate read
+           `drv.inputs.drvs.map.empty()`. */
+        drvIsResolved = std::ranges::none_of(drv.inputs, [](const auto & input) {
+            return std::holds_alternative<SingleDerivedPath::Built>(input.raw());
+        });
         if (auto * p = get(os, id2.outputName)) {
             if (auto & outPath = p->second) {
                 outputInfo = std::make_shared<UnkeyedRealisation>(*outPath);

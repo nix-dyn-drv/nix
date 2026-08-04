@@ -50,7 +50,7 @@ Goal::Co DrvOutputSubstitutionGoal::init()
             continue;
         }
 
-        worker.store.registerDrvOutput({*outputInfo, id});
+        worker.store.registerDrvOutput({*outputInfo, id}, CheckSigs);
 
         trace("finished");
         co_return amDone(ecSuccess);
