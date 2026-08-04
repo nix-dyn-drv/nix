@@ -1,5 +1,6 @@
 #include "derivation-builder-impl.hh"
 #include "nix/store/build/child.hh"
+#include "nix/store/globals.hh"
 
 namespace nix {
 
@@ -64,7 +65,8 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
            The closure can be ~900 paths per build with header-farm inputs and
            the nix-ninja shim never reads the field; serializing it is pure
            overhead on every build. */
-        static bool leanManifest = getEnv("NIX_PROTO_EXTB_LEAN_MANIFEST").value_or("") == "1";
+        static const bool leanManifest =
+            graduatedProtoEnabled(settings.externalBuilderLeanManifest, "NIX_PROTO_EXTB_LEAN_MANIFEST");
         if (!leanManifest) {
             auto l = nlohmann::json::array();
             for (auto & i : inputPaths)

@@ -1,4 +1,5 @@
 #include "nix/store/build/derivation-trampoline-goal.hh"
+#include "nix/store/globals.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/store/build/worker.hh"
 #include "nix/store/build/derived-output-goal.hh"
@@ -72,14 +73,15 @@ Goal::Co DerivationTrampolineGoal::init()
 {
     trace("need to load derivation from file");
 
-    /* PROTOTYPE (NIX_PROTO_TRAMP_DOGOAL=1, default off): resolve a dynamic
+    /* GRADUATED (setting `resolve-dynamic-via-goal`, DEFAULT ON; legacy env
+       NIX_PROTO_TRAMP_DOGOAL still overrides): resolve a dynamic
        drvReq through the worker-cached DerivedOutputGoal (#14833) instead of
        the eager recursive resolveDerivedPath probe + producer build + re-
        resolve triple. The goal is cached per (drv, output) worker-wide, so N
        consumers of one producer share ONE resolution; it consults the build
        trace first and falls back to building only on a miss. This is the
        wiring #14833's machinery was built for. */
-    static const bool doGoal = getEnv("NIX_PROTO_TRAMP_DOGOAL").value_or("") == "1";
+    static const bool doGoal = graduatedProtoEnabled(settings.resolveDynamicViaGoal, "NIX_PROTO_TRAMP_DOGOAL");
     std::optional<StorePath> doGoalDrvPath;
     if (doGoal && buildMode == bmNormal) {
         if (auto * built = std::get_if<SingleDerivedPath::Built>(&drvReq->raw())) {

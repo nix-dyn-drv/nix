@@ -1335,7 +1335,8 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs()
        overlap in opposite orders could ABBA-deadlock; that needs two
        drvs racing to produce ≥2 identical (name, content) outputs
        each, accepted for a gated prototype. */
-    static bool coalesceRegAll = getEnv("NIX_PROTO_COALESCE_REG").value_or("") == "1";
+    static const bool coalesceRegAll =
+        graduatedProtoEnabled(settings.coalesceOutputRegistration, "NIX_PROTO_COALESCE_REG");
     std::list<PathLocks> coalescedOutputLocks;
 
     for (auto & outputName : sortedOutputNames | std::views::reverse) {

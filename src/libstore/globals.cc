@@ -57,6 +57,16 @@ Settings settings;
 
 static GlobalConfig::Register rSettings(&settings);
 
+bool graduatedProtoEnabled(const Setting<bool> & setting, const char * legacyEnvVar)
+{
+    /* An empty value counts as unset: the rigs export these with `X=` in some
+       configurations, and treating that as "false" would silently disable a
+       default-on lever. */
+    if (auto env = getEnv(legacyEnvVar); env.has_value() && !env->empty())
+        return *env == "1";
+    return setting.get();
+}
+
 Settings::Settings()
     : nixStateDir(getEnvOsNonEmpty(OS_STR("NIX_STATE_DIR"))
                       .transform([](auto && s) { return std::filesystem::path(s); })

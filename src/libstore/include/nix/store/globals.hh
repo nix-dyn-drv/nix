@@ -421,6 +421,68 @@ public:
           Set it to 1 to warn on all paths.
         )"};
 
+    /* ── Graduated prototypes ──────────────────────────────────────────────
+       These four shipped as `NIX_PROTO_*` env gates while they were being
+       measured. They are now DEFAULT-ON settings, because the measurement is
+       done: see the slim-rebase validation verdict in the Shinobi ledger
+       (docs/notes/chromium-real-results.md). Each keeps its old env var as an
+       override so an A/B stays a one-variable change, but the setting is the
+       real control and the env var is deprecated.
+
+       Only these four graduated. The fork carries a further fourteen
+       `NIX_PROTO_*` levers deliberately NOT here: their evidence is on the
+       trampoline/eval path, and the validation that justified these four never
+       exercised it. Graduating any of those needs a trampoline-path
+       measurement first. */
+
+    Setting<bool> coalesceOutputRegistration{
+        this,
+        true,
+        "coalesce-output-registration",
+        R"(
+          Register all of a derivation's outputs in one transaction at the end of
+          the build, instead of once per output as each is finalised.
+
+          Measured at 72.2 s -> 48.0 s on a multi-output-heavy workload. Set to
+          `false` to restore per-output registration.
+        )"};
+
+    Setting<bool> resolveDynamicViaGoal{
+        this,
+        true,
+        "resolve-dynamic-via-goal",
+        R"(
+          Resolve a dynamic derivation's `drvReq` through a goal rather than by
+          recursive resolution on the calling thread.
+
+          This is what makes deep dynamic-derivation graphs tractable: the
+          recursive path re-reads derivations per level, and on large graphs it
+          does not finish in useful time. Set to `false` to restore it.
+        )"};
+
+    Setting<bool> inputClosureMemo{
+        this,
+        true,
+        "input-closure-memo",
+        R"(
+          Memoise per-root input closures while building. Sound because the
+          closures involved are immutable for the lifetime of a daemon child.
+
+          Set to `false` to recompute each closure.
+        )"};
+
+    Setting<bool> externalBuilderLeanManifest{
+        this,
+        true,
+        "external-builder-lean-manifest",
+        R"(
+          Omit `inputPaths` from the `build.json` handed to an external builder.
+
+          The full input list is large on wide derivations and no known external
+          builder reads it — the sandbox it needs is already set up by the time it
+          runs. Set to `false` to include it.
+        )"};
+
     /**
      * Get the options needed for profile directory functions.
      */
@@ -429,6 +491,22 @@ public:
 
 // FIXME: don't use a global variable.
 extern nix::Settings settings;
+
+/**
+ * A graduated prototype's effective value: the SETTING, unless its legacy
+ * `NIX_PROTO_*` env var is explicitly set, in which case that wins.
+ *
+ * The rule lives here once rather than being re-spelled at each call site, so
+ * the four graduated levers cannot drift apart in how they resolve. The env
+ * vars are DEPRECATED — they exist so an A/B against the pre-graduation
+ * behaviour stays a one-variable change, and so the rigs that already export
+ * them keep working. Absent or empty env var means "use the setting"; anything
+ * else is read as a boolean, where only `1` is true.
+ *
+ * Callers cache this in a `static const`, so an env override is read once per
+ * process — which is what the env gates already did.
+ */
+bool graduatedProtoEnabled(const Setting<bool> & setting, const char * legacyEnvVar);
 
 /**
  * Load the configuration (from `nix.conf`, `NIX_CONFIG`, etc.) into the

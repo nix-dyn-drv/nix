@@ -211,7 +211,7 @@ Goal::Co DerivationBuildingGoal::gaveUpOnSubstitution()
            across all their dependents. NIX_PROTO_CLOSURE_STATS=1 reports the
            aggregate cost every 200 goals (attribution for the farm-refs cold
            regression). */
-        static bool memoOn = getEnv("NIX_PROTO_CLOSURE_MEMO").value_or("") == "1";
+        static const bool memoOn = graduatedProtoEnabled(settings.inputClosureMemo, "NIX_PROTO_CLOSURE_MEMO");
         static bool statsOn = getEnv("NIX_PROTO_CLOSURE_STATS").value_or("") == "1";
         static std::atomic<uint64_t> closureNs{0};
         static std::atomic<uint64_t> closureGoals{0};
