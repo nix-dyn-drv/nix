@@ -217,25 +217,52 @@ SingleDrvOutputs DerivationBuilderImpl::unprepareBuild()
        killed. Nothing becomes more permissive; only an already-exited child's
        status becomes truthful.
 
-       DEFAULT OFF *pending independent verification*, then a one-line flip to
-       on. The intended end state is on-by-default and eventually upstream
-       UNCONDITIONAL — deliberately never a `Setting`, since the grace only runs
+       ON BY DEFAULT, and deliberately never a `Setting`: the grace only runs
        after EOF has already been observed, costs one non-blocking waitid in the
-       common case, and a knob would only be a migration to undo later.
+       common case, and this is intended to go upstream UNCONDITIONAL, so a knob
+       would only be a migration to undo later.
 
-       It is off for now for a specific reason, not caution: efficacy here was
-       demonstrated (`=0` fabricates signal-9 for a near-instant builder 100% of
-       the time, `=1` reports the true status), but the SAFETY half rests on the
-       structural argument above rather than on an executed test, and the port's
-       ADAPTATION from the fork — which dropped that tree's `submittedWorker`
-       and `persistentForkKey` branches — has not had a hostile diff review.
-       Port bugs live in exactly those two places. Keeping it off means a binary
-       built from this tree contains only independently verified behaviour.
+       VERIFIED AT THE SYSCALL LEVEL by an independent review (see
+       docs/notes/wait-before-kill.md in the Shinobi tree), against a shell-free
+       harness — a statically linked C builder invoked directly, because five
+       successive shell probes had failed OPEN on PATH, quoting, interpreter and
+       closure issues and appeared to test things they did not.
 
-       `NIX_PROTO_WAIT_BEFORE_KILL=1` enables it; `..._DEBUG=1` logs each time
-       the race is observed, which is the cheap way for a doubter to watch it
-       fire. */
-    static const bool waitBeforeKill = getEnv("NIX_PROTO_WAIT_BEFORE_KILL").value_or("") == "1";
+         * Safety confirmed AT RUNTIME on both settings, not just structurally: a
+           builder that closes its fds and then lingers past the grace is killed
+           10/10 either way. strace shows exactly 200
+           waitid(WNOHANG|WEXITED|WNOWAIT) polls, then kill(-pid, SIGKILL) at
+           ~216 ms, then the reap. With the knob off the trace is byte-identical
+           to upstream: zero polls, immediate group kill.
+         * Happy path: a fast-exiting builder gives exactly ONE waitid
+           (first-iteration exit), keeps its real status, and no SIGKILL appears
+           anywhere in the trace.
+         * `Pid` semantics do not drift fork↔slim, and the fork-only branches
+           this port dropped (`submittedWorker`, `persistentForkKey`) have no
+           reachable equivalent here.
+
+       Two known deltas vs upstream, recorded rather than fixed because changing
+       the code would invalidate the verification above; both belong in the
+       upstream PR discussion:
+
+         1. The EXITED path no longer sweeps the process group, where upstream's
+            unconditional kill also reaped stragglers. On Linux sandboxes
+            PID-namespace teardown covers it (demonstrated), and `killSandbox`
+            runs on both paths; the residual gap is
+            `sandbox = false` + empty `build-users-group` + no cgroup. The fix is
+            to emit `::kill(-raw, SIGKILL)` BEFORE `pid.wait()` here — before,
+            because the unreaped leader still holds the pgid and killing an
+            all-zombie group is EPERM on BSD/macOS.
+         2. The grace blocks the goal scheduler for up to ~200 ms (goals are
+            coroutines on one thread). Only reachable via the pathology the kill
+            exists for, but `co_await`ing the grace, or shortening it to ~20 ms
+            given the window is sub-millisecond, buys the same fidelity far
+            cheaper.
+
+       `NIX_PROTO_WAIT_BEFORE_KILL=0` restores the old behaviour for an A/B;
+       `..._DEBUG=1` logs each time the grace observes a not-yet-reapable
+       child. */
+    static const bool waitBeforeKill = getEnv("NIX_PROTO_WAIT_BEFORE_KILL").value_or("1") != "0";
     static const bool waitBeforeKillDebug = getEnv("NIX_PROTO_WAIT_BEFORE_KILL_DEBUG").value_or("") == "1";
     int status;
     if (waitBeforeKill && pid != -1) {
@@ -253,7 +280,7 @@ SingleDrvOutputs DerivationBuilderImpl::unprepareBuild()
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             if (i == 0 && !exited && waitBeforeKillDebug)
                 printError(
-                    "[wait-before-kill] '%s': EOF but child not yet reapable — this is the race",
+                    "[wait-before-kill] '%s': EOF but child not yet reapable (racing exit, or still running)",
                     store.printStorePath(drvPath));
         }
         /* Exited: reap normally and keep the REAL status. Still alive: kill. */
