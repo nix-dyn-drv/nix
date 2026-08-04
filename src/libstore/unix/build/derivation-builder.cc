@@ -241,18 +241,16 @@ SingleDrvOutputs DerivationBuilderImpl::unprepareBuild()
            this port dropped (`submittedWorker`, `persistentForkKey`) have no
            reachable equivalent here.
 
-       Two known deltas vs upstream, recorded rather than fixed because changing
-       the code would invalidate the verification above; both belong in the
-       upstream PR discussion:
+       Two deltas vs upstream the review identified. The first is FIXED below and
+       re-verified; the second is recorded for the upstream PR, since changing it
+       would re-open the verification for no benefit we can currently measure:
 
-         1. The EXITED path no longer sweeps the process group, where upstream's
-            unconditional kill also reaped stragglers. On Linux sandboxes
-            PID-namespace teardown covers it (demonstrated), and `killSandbox`
-            runs on both paths; the residual gap is
-            `sandbox = false` + empty `build-users-group` + no cgroup. The fix is
-            to emit `::kill(-raw, SIGKILL)` BEFORE `pid.wait()` here — before,
-            because the unreaped leader still holds the pgid and killing an
-            all-zombie group is EPERM on BSD/macOS.
+         1. FIXED HERE, see the exited path below: it now sweeps the process
+            group before reaping, which upstream got as a side effect of its
+            unconditional kill. Our rigs run external-builders UNSANDBOXED with
+            no build-users-group and no cgroup, i.e. exactly the configuration
+            where PID-namespace teardown does NOT cover it, so this was our own
+            exposure and not only an upstream courtesy.
          2. The grace blocks the goal scheduler for up to ~200 ms (goals are
             coroutines on one thread). Only reachable via the pathology the kill
             exists for, but `co_await`ing the grace, or shortening it to ~20 ms
@@ -283,8 +281,30 @@ SingleDrvOutputs DerivationBuilderImpl::unprepareBuild()
                     "[wait-before-kill] '%s': EOF but child not yet reapable (racing exit, or still running)",
                     store.printStorePath(drvPath));
         }
-        /* Exited: reap normally and keep the REAL status. Still alive: kill. */
-        status = exited ? pid.wait() : pid.kill();
+        if (exited) {
+            /* Sweep the process group before reaping. Upstream's unconditional
+               `pid.kill()` did this as a side effect, and dropping it would let a
+               builder's forked stragglers outlive the build: the leader has
+               exited, but a grandchild that closed its fds and kept running is
+               still in the group. PID-namespace teardown covers this in a Linux
+               sandbox, but not when builders run UNSANDBOXED with no
+               build-users-group and no cgroup — which is exactly how every rig on
+               this branch runs external-builders, so the exposure here is real
+               rather than theoretical.
+
+               BEFORE `pid.wait()`, not after, and that ordering is the whole
+               subtlety: the unreaped leader is a zombie, and a zombie still
+               RESERVES the pgid. Reap first and the group may be empty or, worse,
+               the pgid may have been recycled. Killing an all-zombie group also
+               returns EPERM on BSD/macOS, which upstream already documents
+               elsewhere in this file — hence ignoring the result. */
+            ::kill(-raw, SIGKILL); /* ignore the result */
+            status = pid.wait();   /* keep the REAL status */
+        } else {
+            /* Genuinely still alive after the grace: kill, exactly as upstream
+               does unconditionally. */
+            status = pid.kill();
+        }
     } else {
         status = pid.kill();
     }
