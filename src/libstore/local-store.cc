@@ -57,6 +57,10 @@
 
 namespace nix {
 
+MakeError(StalePreparedRegistration, Error);
+
+void StalePreparedRegistration::anchor() {}
+
 void LocalStoreConfig::anchor() {}
 
 void LocalBuildStoreConfig::anchor() {}
@@ -678,36 +682,60 @@ void LocalStore::registerDrvOutput(const Realisation & info, CheckSigsFlag check
 void LocalStore::registerDrvOutputUnchecked(const Realisation & info)
 {
     experimentalFeatureSettings.require(Xp::CaDerivations);
-    retrySQLite<void>([&]() {
-        auto state(_state->lock());
-        if (auto oldR = queryRealisation_(*state, info.id)) {
-            if (info.isCompatibleWith(*oldR)) {
-                auto combinedSignatures = oldR->signatures;
-                combinedSignatures.insert(info.signatures.begin(), info.signatures.end());
-                state->stmts->UpdateRealisedOutput.use()
-                    .apply(concatStringsSep(" ", Signature::toStrings(combinedSignatures)))
-                    .apply(info.id.drvPath.to_string())
-                    .apply(info.id.outputName)
-                    .exec();
-            } else {
-                throw Error(
-                    "Trying to register a realisation of '%s', but we already "
-                    "have another one locally.\n"
-                    "Local:  %s\n"
-                    "Remote: %s",
-                    info.id.to_string(),
-                    printStorePath(oldR->outPath),
-                    printStorePath(info.outPath));
-            }
+    auto command = PreparedRegistrationCommand{prepareRealisationBatch(std::span{&info, 1})};
+    commitPreparedRegistrationCommands(std::span{&command, 1});
+}
+
+PreparedRealisationBatch LocalStore::prepareRealisationBatch(std::span<const Realisation> realisations)
+{
+    experimentalFeatureSettings.require(Xp::CaDerivations);
+    return retrySQLite<PreparedRealisationBatch>(
+        [&]() { return prepareRealisationBatch(*_state->lock(), realisations); });
+}
+
+PreparedRealisationBatch LocalStore::prepareRealisationBatch(State & state, std::span<const Realisation> realisations)
+{
+    PreparedRealisationBatch result;
+    std::map<DrvOutput, UnkeyedRealisation> effective;
+
+    for (const auto & incoming : realisations) {
+        std::optional<UnkeyedRealisation> base;
+        if (auto i = effective.find(incoming.id); i != effective.end())
+            base = i->second;
+        else
+            base = queryRealisation_(state, incoming.id);
+
+        auto merged = mergeRealisation(std::move(base), incoming);
+        effective.insert_or_assign(incoming.id, merged);
+        result.realisations.push_back(Realisation{merged, incoming.id});
+        result.estimatedBytes += incoming.id.to_string().size() + printStorePath(merged.outPath).size();
+        for (const auto & signature : merged.signatures)
+            result.estimatedBytes += signature.keyName.size() + signature.sig.size();
+    }
+
+    return result;
+}
+
+void LocalStore::applyPreparedRealisationBatch(State & state, const PreparedRealisationBatch & batch)
+{
+    for (const auto & incoming : batch.realisations) {
+        auto old = queryRealisation_(state, incoming.id);
+        auto merged = mergeRealisation(old, incoming);
+        if (old) {
+            state.stmts->UpdateRealisedOutput.use()
+                .apply(concatStringsSep(" ", Signature::toStrings(merged.signatures)))
+                .apply(incoming.id.drvPath.to_string())
+                .apply(incoming.id.outputName)
+                .exec();
         } else {
-            state->stmts->RegisterRealisedOutput.use()
-                .apply(info.id.drvPath.to_string())
-                .apply(info.id.outputName)
-                .apply(printStorePath(info.outPath))
-                .apply(concatStringsSep(" ", Signature::toStrings(info.signatures)))
+            state.stmts->RegisterRealisedOutput.use()
+                .apply(incoming.id.drvPath.to_string())
+                .apply(incoming.id.outputName)
+                .apply(printStorePath(merged.outPath))
+                .apply(concatStringsSep(" ", Signature::toStrings(merged.signatures)))
                 .exec();
         }
-    });
+    }
 }
 
 void LocalStore::deleteBuildTraces(const std::set<DrvOutput> & keys)
@@ -726,18 +754,11 @@ void LocalStore::deleteBuildTraces(const std::set<DrvOutput> & keys)
 void LocalStore::cacheDrvOutputMapping(
     State & state, const uint64_t deriver, const std::string & outputName, const StorePath & output)
 {
-    retrySQLite<void>([&]() {
-        state.stmts->AddDerivationOutput.use().apply(deriver).apply(outputName).apply(printStorePath(output)).exec();
-    });
+    state.stmts->AddDerivationOutput.use().apply(deriver).apply(outputName).apply(printStorePath(output)).exec();
 }
 
 uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
 {
-    if (info.ca.has_value() && !info.isContentAddressed(*this))
-        throw Error(
-            "cannot add path '%s' to the Nix store because it claims to be content-addressed but isn't",
-            printStorePath(info.path));
-
     state.stmts->RegisterValidPath.use()
         .apply(printStorePath(info.path))
         .apply(info.narHash.to_string(HashFormat::Base16, true))
@@ -749,32 +770,6 @@ uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
         .apply(renderContentAddress(info.ca), (bool) info.ca)
         .exec();
     uint64_t id = state.db.getLastInsertedRowId();
-
-    /* If this is a derivation, then store the derivation outputs in
-       the database.  This is useful for the garbage collector: it can
-       efficiently query whether a path is an output of some
-       derivation. */
-    if (info.path.isDerivation()) {
-        auto parsedDrv = readInvalidDerivation(info.path);
-
-        /* Verify that the output paths in the derivation are correct
-           (i.e., follow the scheme for computing output paths from
-           derivations).  Note that if this throws an error, then the
-           DB transaction is rolled back, so the path validity
-           registration above is undone. */
-        checkInvariants(parsedDrv, *this, info.path);
-
-        for (auto & i : outputsAndOptPaths(parsedDrv, *this)) {
-            /* Floating CA derivations have indeterminate output paths until
-               they are built, so don't register anything in that case */
-            if (i.second.second)
-                cacheDrvOutputMapping(state, id, i.first, *i.second.second);
-        }
-    }
-
-    if (pathInfoCache)
-        pathInfoCache->lock()->upsert(
-            info.path, PathInfoCacheValue{.value = std::make_shared<const ValidPathInfo>(info)});
 
     return id;
 }
@@ -994,47 +989,139 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
         sync();
 #endif
 
-    return retrySQLite<void>([&]() {
-        auto state(_state->lock());
+    while (true) {
+        auto command = PreparedRegistrationCommand{preparePathRegistrationGroup(infos, time(nullptr))};
+        try {
+            commitPreparedRegistrationCommands(std::span{&command, 1});
+            return;
+        } catch (StalePreparedRegistration &) {
+        }
+    }
+}
 
+PreparedPathRegistrationGroup LocalStore::preparePathRegistrationGroup(const ValidPathInfos & infos, time_t acceptedAt)
+{
+    return retrySQLite<PreparedPathRegistrationGroup>(
+        [&]() { return preparePathRegistrationGroup(*_state->lock(), infos, acceptedAt); });
+}
+
+PreparedPathRegistrationGroup
+LocalStore::preparePathRegistrationGroup(State & state, const ValidPathInfos & infos, time_t acceptedAt)
+{
+    PreparedPathRegistrationGroup result;
+    StorePathSet groupPaths;
+    StorePathSet durablePaths;
+
+    for (const auto & [_, incoming] : infos) {
+        if (incoming.narHash.algo != HashAlgorithm::SHA256)
+            throw Error("cannot register path '%s' because its NAR hash is not SHA-256", printStorePath(incoming.path));
+
+        std::optional<ValidPathInfo> base;
+        if (auto durable = queryPathInfoInternal(state, incoming.path))
+            base = *durable;
+
+        auto effective = mergePathRegistration(std::move(base), incoming, acceptedAt);
+        if (effective.disposition == PathRegistrationDisposition::Insert && effective.info.ca
+            && !effective.info.isContentAddressed(*this))
+            throw Error(
+                "cannot add path '%s' to the Nix store because it claims to be content-addressed but isn't",
+                printStorePath(effective.info.path));
+
+        PreparedDerivationOutputs staticOutputs;
+        if (effective.disposition == PathRegistrationDisposition::Insert && effective.info.path.isDerivation()) {
+            auto parsedDrv = readInvalidDerivation(effective.info.path);
+            checkInvariants(parsedDrv, *this, effective.info.path);
+            for (auto & [outputName, output] : outputsAndOptPaths(parsedDrv, *this))
+                if (output.second)
+                    staticOutputs.emplace(outputName, *output.second);
+        }
+
+        result.estimatedBytes += printStorePath(effective.info.path).size()
+                                 + effective.info.narHash.to_string(HashFormat::Base16, true).size();
+        for (const auto & reference : effective.info.references)
+            result.estimatedBytes += printStorePath(reference).size();
+        for (const auto & signature : effective.info.sigs)
+            result.estimatedBytes += signature.keyName.size() + signature.sig.size();
+        for (const auto & [outputName, outputPath] : staticOutputs)
+            result.estimatedBytes += outputName.size() + printStorePath(outputPath).size();
+
+        groupPaths.insert(effective.info.path);
+        result.paths.push_back(
+            PreparedPathRegistration{
+                .info = std::move(effective.info),
+                .disposition = effective.disposition,
+                .staticOutputs = std::move(staticOutputs),
+            });
+    }
+
+    for (const auto & registration : result.paths)
+        for (const auto & reference : registration.info.references)
+            if (!groupPaths.contains(reference) && isValidPath_(state, reference))
+                durablePaths.insert(reference);
+
+    validateRegistrationGraph(result, durablePaths);
+    return result;
+}
+
+void LocalStore::applyPreparedPathRegistrationGroup(State & state, const PreparedPathRegistrationGroup & group)
+{
+    std::vector<PreparedPathRegistration> effectiveRegistrations;
+    effectiveRegistrations.reserve(group.paths.size());
+    for (const auto & registration : group.paths) {
+        if (auto current = queryPathInfoInternal(state, registration.info.path)) {
+            auto effective = mergePathRegistration(*current, registration.info, registration.info.registrationTime);
+            effectiveRegistrations.push_back(
+                PreparedPathRegistration{
+                    .info = std::move(effective.info),
+                    .disposition = PathRegistrationDisposition::Update,
+                });
+        } else if (registration.disposition == PathRegistrationDisposition::Update) {
+            throw StalePreparedRegistration(
+                "path '%s' disappeared after registration preparation", printStorePath(registration.info.path));
+        } else {
+            effectiveRegistrations.push_back(registration);
+        }
+    }
+
+    for (const auto & registration : effectiveRegistrations) {
+        if (registration.disposition == PathRegistrationDisposition::Insert)
+            addValidPath(state, registration.info);
+        else
+            updatePathInfo(state, registration.info);
+        invalidatePathInfoCacheFor(registration.info.path);
+    }
+
+    for (const auto & registration : effectiveRegistrations) {
+        if (registration.disposition != PathRegistrationDisposition::Insert)
+            continue;
+        auto drvId = queryValidPathId(state, registration.info.path);
+        for (const auto & [outputName, outputPath] : registration.staticOutputs)
+            cacheDrvOutputMapping(state, drvId, outputName, outputPath);
+    }
+
+    for (const auto & registration : effectiveRegistrations) {
+        auto referrer = queryValidPathId(state, registration.info.path);
+        for (const auto & reference : registration.info.references)
+            state.stmts->AddReference.use().apply(referrer).apply(queryValidPathId(state, reference)).exec();
+    }
+}
+
+void LocalStore::commitPreparedRegistrationCommands(std::span<const PreparedRegistrationCommand> commands)
+{
+    retrySQLite<void>([&]() {
+        auto state = _state->lock();
         SQLiteTxn txn(state->db);
-        StorePathSet paths;
 
-        for (auto & [_, i] : infos) {
-            assert(i.narHash.algo == HashAlgorithm::SHA256);
-            if (isValidPath_(*state, i.path))
-                updatePathInfo(*state, i);
-            else
-                addValidPath(*state, i);
-            paths.insert(i.path);
-        }
-
-        for (auto & [_, i] : infos) {
-            auto referrer = queryValidPathId(*state, i.path);
-            for (auto & j : i.references)
-                state->stmts->AddReference.use().apply(referrer).apply(queryValidPathId(*state, j)).exec();
-        }
-
-        /* Do a topological sort of the paths.  This will throw an
-           error if a cycle is detected and roll back the
-           transaction.  Cycles can only occur when a derivation
-           has multiple outputs. */
-        auto topoSortResult = topoSort(paths, [&](const StorePath & path) {
-            auto i = infos.find(path);
-            return i == infos.end() ? StorePathSet() : i->second.references;
-        });
-
-        std::visit(
-            overloaded{
-                [&](const Cycle<StorePath> & cycle) {
-                    throw BuildError(
-                        BuildResult::Failure::OutputRejected,
-                        "cycle detected in the references of '%s' from '%s'",
-                        printStorePath(cycle.path),
-                        printStorePath(cycle.parent));
+        for (const auto & command : commands)
+            std::visit(
+                overloaded{
+                    [&](const PreparedPathRegistrationGroup & group) {
+                        applyPreparedPathRegistrationGroup(*state, group);
+                    },
+                    [&](const PreparedRealisationBatch & batch) { applyPreparedRealisationBatch(*state, batch); },
+                    [&](const AddSignaturesCommand & signatures) { applyPreparedAddSignatures(*state, signatures); },
                 },
-                [](auto &) { /* Success, continue */ }},
-            topoSortResult);
+                command);
 
         txn.commit();
     });
@@ -1622,19 +1709,42 @@ void LocalStore::vacuumDB()
 
 void LocalStore::addSignatures(const StorePath & storePath, const std::set<Signature> & sigs)
 {
-    retrySQLite<void>([&]() {
-        auto state(_state->lock());
+    auto command = PreparedRegistrationCommand{prepareAddSignatures(storePath, sigs)};
+    commitPreparedRegistrationCommands(std::span{&command, 1});
+}
 
-        SQLiteTxn txn(state->db);
+AddSignaturesCommand LocalStore::prepareAddSignatures(const StorePath & path, const std::set<Signature> & signatures)
+{
+    return retrySQLite<AddSignaturesCommand>([&]() { return prepareAddSignatures(*_state->lock(), path, signatures); });
+}
 
-        auto info = std::const_pointer_cast<ValidPathInfo>(queryPathInfoInternal(*state, storePath));
+AddSignaturesCommand
+LocalStore::prepareAddSignatures(State & state, const StorePath & path, const std::set<Signature> & signatures)
+{
+    auto info = queryPathInfoInternal(state, path);
+    if (!info)
+        throw InvalidPath("path '%s' is not valid", printStorePath(path));
 
-        info->sigs.insert(sigs.begin(), sigs.end());
+    uint64_t estimatedBytes = printStorePath(path).size();
+    for (const auto & signature : signatures)
+        estimatedBytes += signature.keyName.size() + signature.sig.size();
 
-        updatePathInfo(*state, *info);
+    return AddSignaturesCommand{
+        .path = path,
+        .signatures = signatures,
+        .estimatedBytes = estimatedBytes,
+    };
+}
 
-        txn.commit();
-    });
+void LocalStore::applyPreparedAddSignatures(State & state, const AddSignaturesCommand & command)
+{
+    auto info = std::const_pointer_cast<ValidPathInfo>(queryPathInfoInternal(state, command.path));
+    if (!info)
+        throw InvalidPath("path '%s' is not valid", printStorePath(command.path));
+
+    info->sigs = mergeSignatures(info->sigs, command.signatures);
+    updatePathInfo(state, *info);
+    invalidatePathInfoCacheFor(command.path);
 }
 
 std::optional<std::pair<int64_t, UnkeyedRealisation>>

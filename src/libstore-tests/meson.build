@@ -73,6 +73,7 @@ sources = files(
   'local-fs-store.cc',
   'local-overlay-store.cc',
   'local-store.cc',
+  'local-store-registration-batch.cc',
   'machines.cc',
   'main.cc',
   'nar-info-disk-cache.cc',

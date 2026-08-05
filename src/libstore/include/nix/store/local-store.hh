@@ -4,6 +4,7 @@
 #include "nix/store/sqlite.hh"
 
 #include "nix/store/pathlocks.hh"
+#include "nix/store/registration-command.hh"
 #include "nix/store/store-api.hh"
 #include "nix/store/indirect-root-store.hh"
 #include "nix/util/sync.hh"
@@ -438,6 +439,14 @@ public:
 
     virtual void registerValidPaths(const ValidPathInfos & infos);
 
+    PreparedPathRegistrationGroup preparePathRegistrationGroup(const ValidPathInfos & infos, time_t acceptedAt);
+
+    PreparedRealisationBatch prepareRealisationBatch(std::span<const Realisation> realisations);
+
+    AddSignaturesCommand prepareAddSignatures(const StorePath & path, const std::set<Signature> & signatures);
+
+    void commitPreparedRegistrationCommands(std::span<const PreparedRegistrationCommand> commands);
+
     unsigned int getProtocol() override;
 
     std::optional<TrustedFlag> isTrustedClient() override;
@@ -500,6 +509,20 @@ private:
     uint64_t queryValidPathId(State & state, const StorePath & path);
 
     uint64_t addValidPath(State & state, const ValidPathInfo & info);
+
+    PreparedPathRegistrationGroup
+    preparePathRegistrationGroup(State & state, const ValidPathInfos & infos, time_t acceptedAt);
+
+    PreparedRealisationBatch prepareRealisationBatch(State & state, std::span<const Realisation> realisations);
+
+    AddSignaturesCommand
+    prepareAddSignatures(State & state, const StorePath & path, const std::set<Signature> & signatures);
+
+    void applyPreparedPathRegistrationGroup(State & state, const PreparedPathRegistrationGroup & group);
+
+    void applyPreparedRealisationBatch(State & state, const PreparedRealisationBatch & batch);
+
+    void applyPreparedAddSignatures(State & state, const AddSignaturesCommand & command);
 
     void invalidatePath(State & state, const StorePath & path);
 
