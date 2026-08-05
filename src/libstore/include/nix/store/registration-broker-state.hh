@@ -91,6 +91,8 @@ public:
 
     FlushBatch selectFlushBatch(bool force);
     void completeFlush(BrokerSequence through);
+    void completeFlush(BrokerSequence through, std::chrono::steady_clock::time_point durableAt);
+    void recordBusyRetry(std::chrono::milliseconds delay);
     bool waitForFlushRequest(std::stop_token stopToken = {});
     void notifyFlushWaiters();
 

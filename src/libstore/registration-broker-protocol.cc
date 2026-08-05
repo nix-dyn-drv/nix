@@ -532,9 +532,8 @@ uint64_t measureRegistrationBrokerPathRegistrationFrameBody(const StoreDirConfig
 uint64_t measureRegistrationBrokerPathRegistrationFrameBody(
     const StoreDirConfig & store, const PreparedPathRegistrationGroup & group)
 {
-    return measureRequestBody(RegistrationBrokerOp::AcceptPathRegistrationGroup, [&](Sink & sink) {
-        writeGroup(store, sink, group);
-    });
+    return measureRequestBody(
+        RegistrationBrokerOp::AcceptPathRegistrationGroup, [&](Sink & sink) { writeGroup(store, sink, group); });
 }
 
 uint64_t measureRegistrationBrokerRealisationFrameBody(
@@ -545,12 +544,11 @@ uint64_t measureRegistrationBrokerRealisationFrameBody(
     });
 }
 
-uint64_t measureRegistrationBrokerRealisationFrameBody(
-    const StoreDirConfig & store, const PreparedRealisationBatch & batch)
+uint64_t
+measureRegistrationBrokerRealisationFrameBody(const StoreDirConfig & store, const PreparedRealisationBatch & batch)
 {
-    return measureRequestBody(RegistrationBrokerOp::AcceptRealisationBatch, [&](Sink & sink) {
-        writeBatch(store, sink, batch);
-    });
+    return measureRequestBody(
+        RegistrationBrokerOp::AcceptRealisationBatch, [&](Sink & sink) { writeBatch(store, sink, batch); });
 }
 
 uint64_t measureRegistrationBrokerAddSignaturesFrameBody(
@@ -657,7 +655,13 @@ RegistrationBrokerFrame makeRegistrationBrokerResponse(
                     sink << value.token;
                 } else if constexpr (std::is_same_v<T, RegistrationBrokerStats>) {
                     sink << value.epoch << value.lastAcceptedSequence << value.lastFlushedSequence
-                         << value.pendingCommands << value.pendingBytes;
+                         << value.pendingCommands << value.pendingBytes << value.acceptedCommands
+                         << value.acceptedPathOperations << value.committedTransactions << value.committedCommands
+                         << value.committedPathOperations << value.committedBytes << value.maxTransactionPathOperations
+                         << value.maxTransactionBytes << value.maxPendingBytes
+                         << value.totalDurabilityLatencyMicroseconds << value.maxDurabilityLatencyMicroseconds
+                         << value.busyRetryCount << value.busyRetryDelayMilliseconds << value.barrierCount
+                         << value.maintenanceCount << uint8_t(value.fatal);
                 }
             },
             response);
@@ -714,13 +718,35 @@ readRegistrationBrokerResponse(const StoreDirConfig & store, const RegistrationB
         case RegistrationBrokerOp::EndMaintenance:
         case RegistrationBrokerOp::Quiesce:
             return RegistrationBrokerResponse{RegistrationBrokerEmpty{}};
-        case RegistrationBrokerOp::GetStats:
-            return RegistrationBrokerResponse{RegistrationBrokerStats{
-                readNum<uint64_t>(source),
-                readNum<uint64_t>(source),
-                readNum<uint64_t>(source),
-                readNum<uint64_t>(source),
-                readNum<uint64_t>(source)}};
+        case RegistrationBrokerOp::GetStats: {
+            RegistrationBrokerStats stats{
+                .epoch = readNum<uint64_t>(source),
+                .lastAcceptedSequence = readNum<uint64_t>(source),
+                .lastFlushedSequence = readNum<uint64_t>(source),
+                .pendingCommands = readNum<uint64_t>(source),
+                .pendingBytes = readNum<uint64_t>(source),
+                .acceptedCommands = readNum<uint64_t>(source),
+                .acceptedPathOperations = readNum<uint64_t>(source),
+                .committedTransactions = readNum<uint64_t>(source),
+                .committedCommands = readNum<uint64_t>(source),
+                .committedPathOperations = readNum<uint64_t>(source),
+                .committedBytes = readNum<uint64_t>(source),
+                .maxTransactionPathOperations = readNum<uint64_t>(source),
+                .maxTransactionBytes = readNum<uint64_t>(source),
+                .maxPendingBytes = readNum<uint64_t>(source),
+                .totalDurabilityLatencyMicroseconds = readNum<uint64_t>(source),
+                .maxDurabilityLatencyMicroseconds = readNum<uint64_t>(source),
+                .busyRetryCount = readNum<uint64_t>(source),
+                .busyRetryDelayMilliseconds = readNum<uint64_t>(source),
+                .barrierCount = readNum<uint64_t>(source),
+                .maintenanceCount = readNum<uint64_t>(source),
+            };
+            auto fatal = readNum<uint8_t>(source);
+            if (fatal > 1)
+                throw Error("invalid registration broker boolean value");
+            stats.fatal = fatal;
+            return RegistrationBrokerResponse{stats};
+        }
         }
         throw Error("unknown registration broker operation");
     }();

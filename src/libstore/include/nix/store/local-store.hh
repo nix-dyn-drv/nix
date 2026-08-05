@@ -16,6 +16,15 @@
 
 namespace nix {
 
+enum class LocalStoreDatabaseAccess {
+    Ordinary,
+    BrokerClient,
+    BrokerReader,
+    BrokerWriter,
+};
+
+class RegistrationBrokerDatabase;
+
 /**
  * Nix store and database schema version.
  *
@@ -191,6 +200,18 @@ public:
     ref<const LocalStoreConfig> config;
 
 private:
+
+    const LocalStoreDatabaseAccess databaseAccess;
+
+    LocalStore(ref<const Config> params, LocalStoreDatabaseAccess databaseAccess);
+
+    std::optional<ValidPathInfo> queryPathInfoForRegistrationBroker(const StorePath & path);
+    bool isValidPathForRegistrationBroker(const StorePath & path);
+    std::optional<UnkeyedRealisation> queryRealisationForRegistrationBroker(const DrvOutput & id);
+    PreparedDerivationOutputs prepareDerivationOutputsForRegistrationBroker(const ValidPathInfo & info);
+    void commitPreparedRegistrationCommandsOnce(std::span<const PreparedRegistrationCommand> commands);
+
+    friend class RegistrationBrokerDatabase;
 
     /**
      * Lock file used for upgrading.

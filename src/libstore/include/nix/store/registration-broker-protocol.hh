@@ -211,11 +211,27 @@ struct RegistrationBrokerMaintenanceLease
 
 struct RegistrationBrokerStats
 {
-    uint64_t epoch;
-    uint64_t lastAcceptedSequence;
-    uint64_t lastFlushedSequence;
-    uint64_t pendingCommands;
-    uint64_t pendingBytes;
+    uint64_t epoch = 0;
+    uint64_t lastAcceptedSequence = 0;
+    uint64_t lastFlushedSequence = 0;
+    uint64_t pendingCommands = 0;
+    uint64_t pendingBytes = 0;
+    uint64_t acceptedCommands = 0;
+    uint64_t acceptedPathOperations = 0;
+    uint64_t committedTransactions = 0;
+    uint64_t committedCommands = 0;
+    uint64_t committedPathOperations = 0;
+    uint64_t committedBytes = 0;
+    uint64_t maxTransactionPathOperations = 0;
+    uint64_t maxTransactionBytes = 0;
+    uint64_t maxPendingBytes = 0;
+    uint64_t totalDurabilityLatencyMicroseconds = 0;
+    uint64_t maxDurabilityLatencyMicroseconds = 0;
+    uint64_t busyRetryCount = 0;
+    uint64_t busyRetryDelayMilliseconds = 0;
+    uint64_t barrierCount = 0;
+    uint64_t maintenanceCount = 0;
+    bool fatal = false;
 };
 
 struct RegistrationBrokerEmpty
@@ -262,8 +278,8 @@ uint64_t measureRegistrationBrokerPathRegistrationFrameBody(
     const StoreDirConfig & store, const PreparedPathRegistrationGroup & group);
 uint64_t measureRegistrationBrokerRealisationFrameBody(
     const StoreDirConfig & store, const std::vector<Realisation> & realisations);
-uint64_t measureRegistrationBrokerRealisationFrameBody(
-    const StoreDirConfig & store, const PreparedRealisationBatch & batch);
+uint64_t
+measureRegistrationBrokerRealisationFrameBody(const StoreDirConfig & store, const PreparedRealisationBatch & batch);
 uint64_t measureRegistrationBrokerAddSignaturesFrameBody(
     const StoreDirConfig & store, const StorePath & path, const std::set<Signature> & signatures);
 

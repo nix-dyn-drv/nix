@@ -82,6 +82,7 @@ headers = [ config_pub_h ] + files(
   'realisation.hh',
   'references.hh',
   'registration-broker-protocol.hh',
+  'registration-broker-database.hh',
   'registration-broker-state.hh',
   'registration-command.hh',
   'remote-fs-accessor.hh',

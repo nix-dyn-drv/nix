@@ -128,9 +128,15 @@ struct LocalStore::State::Stmts
 };
 
 LocalStore::LocalStore(ref<const Config> config)
+    : LocalStore(std::move(config), LocalStoreDatabaseAccess::Ordinary)
+{
+}
+
+LocalStore::LocalStore(ref<const Config> config, LocalStoreDatabaseAccess databaseAccess)
     : Store{*config}
     , LocalFSStore{*config}
     , config{config}
+    , databaseAccess{databaseAccess}
     , _state(make_ref<Sync<State>>())
     , dbDir(config->stateDir.get() / "db")
     , linksDir(config->realStoreDir.get() / ".links")
@@ -139,6 +145,9 @@ LocalStore::LocalStore(ref<const Config> config)
     , tempRootsDir(config->stateDir.get() / "temproots")
     , fnTempRoots(tempRootsDir / std::to_string(getpid()))
 {
+    const bool brokerQueryOnly = databaseAccess == LocalStoreDatabaseAccess::BrokerClient
+                                 || databaseAccess == LocalStoreDatabaseAccess::BrokerReader;
+    const bool canWriteMetadata = !config->readOnly && !brokerQueryOnly;
     auto state(_state->lock());
     state->stmts = std::make_unique<State::Stmts>();
 
@@ -146,7 +155,7 @@ LocalStore::LocalStore(ref<const Config> config)
     createDirs(config->realStoreDir.get());
     if (config->readOnly) {
         experimentalFeatureSettings.require(Xp::ReadOnlyLocalStore);
-    } else {
+    } else if (canWriteMetadata) {
         makeStoreWritable();
     }
     createDirs(linksDir);
@@ -161,7 +170,7 @@ LocalStore::LocalStore(ref<const Config> config)
 
     for (auto & perUserDir : {profilesDir / "per-user", gcRootsDir / "per-user"}) {
         createDirs(perUserDir);
-        if (!config->readOnly) {
+        if (canWriteMetadata) {
             // Skip chmod call if the directory already has the correct permissions (0755).
             // This is to avoid failing when the executing user lacks permissions to change the directory's permissions
             // even if it would be no-op.
@@ -180,7 +189,7 @@ LocalStore::LocalStore(ref<const Config> config)
             printError(
                 "warning: the group '%1%' specified in 'build-users-group' does not exist",
                 localSettings.buildUsersGroup);
-        else if (!config->readOnly) {
+        else if (canWriteMetadata) {
             auto st = stat(config->realStoreDir.get());
 
             if (st.st_uid != 0 || st.st_gid != gr->gr_gid || (st.st_mode & ~S_IFMT) != perm) {
@@ -209,34 +218,36 @@ LocalStore::LocalStore(ref<const Config> config)
        this prevents the garbage collector from running when it's most
        needed, we reserve some dummy space that we can free just
        before doing a garbage collection. */
-    try {
-        auto st = maybeStat(reservedPath);
-        if (!st || st->st_size != gcSettings.reservedSize) {
-            AutoCloseFD fd = toDescriptor(open(
-                reservedPath.string().c_str(),
-                O_WRONLY | O_CREAT
+    if (canWriteMetadata) {
+        try {
+            auto st = maybeStat(reservedPath);
+            if (!st || st->st_size != gcSettings.reservedSize) {
+                AutoCloseFD fd = toDescriptor(open(
+                    reservedPath.string().c_str(),
+                    O_WRONLY | O_CREAT
 #ifndef _WIN32
-                    | O_CLOEXEC
+                        | O_CLOEXEC
 #endif
-                ,
-                0600));
-            int res = -1;
+                    ,
+                    0600));
+                int res = -1;
 #if HAVE_POSIX_FALLOCATE
-            res = posix_fallocate(fd.get(), 0, gcSettings.reservedSize);
+                res = posix_fallocate(fd.get(), 0, gcSettings.reservedSize);
 #endif
-            if (res != 0) {
-                writeFull(fd.get(), std::string(gcSettings.reservedSize, 'X'));
-                [[gnu::unused]] auto res2 =
+                if (res != 0) {
+                    writeFull(fd.get(), std::string(gcSettings.reservedSize, 'X'));
+                    [[gnu::unused]] auto res2 =
 
 #ifdef _WIN32
-                    SetEndOfFile(fd.get())
+                        SetEndOfFile(fd.get())
 #else
-                    ftruncate(fd.get(), gcSettings.reservedSize)
+                        ftruncate(fd.get(), gcSettings.reservedSize)
 #endif
-                    ;
+                        ;
+                }
             }
+        } catch (SystemError & e) { /* don't care about errors */
         }
-    } catch (SystemError & e) { /* don't care about errors */
     }
 
     /* Acquire the big fat lock in shared mode to make sure that no
@@ -264,7 +275,7 @@ LocalStore::LocalStore(ref<const Config> config)
     /* Check the current database schema and if necessary do an
        upgrade.  */
     int curSchema = getSchema();
-    if (config->readOnly && curSchema < nixSchemaVersion) {
+    if (!canWriteMetadata && curSchema < nixSchemaVersion) {
         debug("current schema version: %d", curSchema);
         debug("supported schema version: %d", nixSchemaVersion);
         throw Error(
@@ -346,7 +357,7 @@ LocalStore::LocalStore(ref<const Config> config)
     else
         openDB(*state, false);
 
-    if (!config->readOnly && upgradeDBSchema(*state, true)) {
+    if (canWriteMetadata && upgradeDBSchema(*state, true)) {
         acquireWriteLock();
         upgradeDBSchema(*state, false);
         // Downgrade to a read lock and hold to prevent other processes from
@@ -519,12 +530,15 @@ int LocalStore::getSchema()
 
 void LocalStore::openDB(State & state, bool create)
 {
-    if (create && config->readOnly) {
+    const bool brokerQueryOnly = databaseAccess == LocalStoreDatabaseAccess::BrokerClient
+                                 || databaseAccess == LocalStoreDatabaseAccess::BrokerReader;
+    const bool canWriteMetadata = !config->readOnly && !brokerQueryOnly;
+    if (create && !canWriteMetadata) {
         throw Error("cannot create database while in read-only mode");
     }
 
-    if (access(dbDir.string().c_str(), R_OK | (config->readOnly ? 0 : W_OK)))
-        throw SysError("Nix database directory %1% is not writable", PathFmt(dbDir));
+    if (access(dbDir.string().c_str(), R_OK | (canWriteMetadata ? W_OK : 0)))
+        throw SysError("cannot access Nix database directory %1%", PathFmt(dbDir));
 
     /* Open the Nix database. */
     auto & db(state.db);
@@ -532,6 +546,10 @@ void LocalStore::openDB(State & state, bool create)
                     : create         ? SQLiteOpenMode::Normal
                                      : SQLiteOpenMode::NoCreate;
     state.db = SQLite(dbDir / "db.sqlite", {.mode = openMode, .useWAL = settings.useSQLiteWAL});
+    if (brokerQueryOnly)
+        state.db.exec("pragma query_only = 1");
+    if (databaseAccess == LocalStoreDatabaseAccess::BrokerWriter && sqlite3_busy_timeout(state.db, 0) != SQLITE_OK)
+        SQLiteError::throw_(state.db, "setting broker writer timeout");
 
 #ifdef __CYGWIN__
     /* The cygwin version of sqlite3 has a patch which calls
@@ -865,6 +883,40 @@ bool LocalStore::isValidPathUncached(const StorePath & path)
     return retrySQLite<bool>([&]() { return isValidPath_(*_state->lock(), path); });
 }
 
+std::optional<ValidPathInfo> LocalStore::queryPathInfoForRegistrationBroker(const StorePath & path)
+{
+    return retrySQLite<std::optional<ValidPathInfo>>([&] {
+        auto info = queryPathInfoInternal(*_state->lock(), path);
+        return info ? std::optional{*info} : std::nullopt;
+    });
+}
+
+bool LocalStore::isValidPathForRegistrationBroker(const StorePath & path)
+{
+    return retrySQLite<bool>([&] { return isValidPath_(*_state->lock(), path); });
+}
+
+std::optional<UnkeyedRealisation> LocalStore::queryRealisationForRegistrationBroker(const DrvOutput & id)
+{
+    return retrySQLite<std::optional<UnkeyedRealisation>>([&] {
+        auto result = queryRealisation_(*_state->lock(), id);
+        return result ? std::optional<UnkeyedRealisation>{*result} : std::nullopt;
+    });
+}
+
+PreparedDerivationOutputs LocalStore::prepareDerivationOutputsForRegistrationBroker(const ValidPathInfo & info)
+{
+    PreparedDerivationOutputs result;
+    if (!info.path.isDerivation())
+        return result;
+    auto parsedDrv = readInvalidDerivation(info.path);
+    checkInvariants(parsedDrv, *this, info.path);
+    for (auto & [outputName, output] : outputsAndOptPaths(parsedDrv, *this))
+        if (output.second)
+            result.emplace(outputName, *output.second);
+    return result;
+}
+
 StorePathSet LocalStore::queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute)
 {
     StorePathSet res;
@@ -1108,23 +1160,24 @@ void LocalStore::applyPreparedPathRegistrationGroup(State & state, const Prepare
 
 void LocalStore::commitPreparedRegistrationCommands(std::span<const PreparedRegistrationCommand> commands)
 {
-    retrySQLite<void>([&]() {
-        auto state = _state->lock();
-        SQLiteTxn txn(state->db);
+    retrySQLite<void>([&]() { commitPreparedRegistrationCommandsOnce(commands); });
+}
 
-        for (const auto & command : commands)
-            std::visit(
-                overloaded{
-                    [&](const PreparedPathRegistrationGroup & group) {
-                        applyPreparedPathRegistrationGroup(*state, group);
-                    },
-                    [&](const PreparedRealisationBatch & batch) { applyPreparedRealisationBatch(*state, batch); },
-                    [&](const AddSignaturesCommand & signatures) { applyPreparedAddSignatures(*state, signatures); },
-                },
-                command);
+void LocalStore::commitPreparedRegistrationCommandsOnce(std::span<const PreparedRegistrationCommand> commands)
+{
+    auto state = _state->lock();
+    SQLiteTxn txn(state->db);
 
-        txn.commit();
-    });
+    for (const auto & command : commands)
+        std::visit(
+            overloaded{
+                [&](const PreparedPathRegistrationGroup & group) { applyPreparedPathRegistrationGroup(*state, group); },
+                [&](const PreparedRealisationBatch & batch) { applyPreparedRealisationBatch(*state, batch); },
+                [&](const AddSignaturesCommand & signatures) { applyPreparedAddSignatures(*state, signatures); },
+            },
+            command);
+
+    txn.commit();
 }
 
 /* Invalidate a path.  The caller is responsible for checking that

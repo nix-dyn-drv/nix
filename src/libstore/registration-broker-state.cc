@@ -196,6 +196,21 @@ struct RegistrationBrokerState::Impl
     BrokerSequence forcedThrough = 0;
     uint64_t pendingBytes = 0;
     uint64_t pendingPaths = 0;
+    uint64_t acceptedCommands = 0;
+    uint64_t acceptedPathOperations = 0;
+    uint64_t committedTransactions = 0;
+    uint64_t committedCommands = 0;
+    uint64_t committedPathOperations = 0;
+    uint64_t committedBytes = 0;
+    uint64_t maxTransactionPathOperations = 0;
+    uint64_t maxTransactionBytes = 0;
+    uint64_t maxPendingBytes = 0;
+    uint64_t totalDurabilityLatencyMicroseconds = 0;
+    uint64_t maxDurabilityLatencyMicroseconds = 0;
+    uint64_t busyRetryCount = 0;
+    uint64_t busyRetryDelayMilliseconds = 0;
+    uint64_t barrierCount = 0;
+    uint64_t maintenanceCount = 0;
     uint64_t activeReservations = 0;
     uint64_t blockedAdmissionCount = 0;
     bool backpressure = false;
@@ -386,6 +401,9 @@ struct RegistrationBrokerState::Impl
         lastAccepted = published.sequence;
         pendingBytes = addBytes(pendingBytes, published.pendingCharge);
         pendingPaths = addBytes(pendingPaths, published.pathCount);
+        acceptedCommands = addBytes(acceptedCommands, 1);
+        acceptedPathOperations = addBytes(acceptedPathOperations, published.pathCount);
+        maxPendingBytes = std::max(maxPendingBytes, pendingBytes);
 
         if (pendingBytes >= limits.maxPendingBytes)
             backpressure = true;
@@ -610,8 +628,7 @@ BrokerSequence RegistrationBrokerState::acceptPathRegistrationGroup(
                 pendingCharge = addBytes(pendingCharge, estimatePathIndex(effect.info, effect.staticOutputs));
             auto preparationWatermark = impl->lastAccepted;
             lock.unlock();
-            impl->checkFrameBound(
-                measureRegistrationBrokerPathRegistrationFrameBody(impl->store, group), std::nullopt);
+            impl->checkFrameBound(measureRegistrationBrokerPathRegistrationFrameBody(impl->store, group), std::nullopt);
             impl->checkPendingBound(pendingCharge);
             lock.lock();
             impl->checkAdmissionState();
@@ -734,8 +751,7 @@ BrokerSequence RegistrationBrokerState::acceptRealisationBatch(
                 pendingCharge = addBytes(pendingCharge, estimateRealisationIndex(effect));
             auto preparationWatermark = impl->lastAccepted;
             lock.unlock();
-            impl->checkFrameBound(
-                measureRegistrationBrokerRealisationFrameBody(impl->store, batch), std::nullopt);
+            impl->checkFrameBound(measureRegistrationBrokerRealisationFrameBody(impl->store, batch), std::nullopt);
             impl->checkPendingBound(pendingCharge);
             lock.lock();
             impl->checkAdmissionState();
@@ -957,17 +973,41 @@ FlushBatch RegistrationBrokerState::selectFlushBatch(bool force)
 
 void RegistrationBrokerState::completeFlush(BrokerSequence through)
 {
+    completeFlush(through, std::chrono::steady_clock::now());
+}
+
+void RegistrationBrokerState::completeFlush(BrokerSequence through, std::chrono::steady_clock::time_point durableAt)
+{
     std::lock_guard lock{impl->mutex};
     if (impl->fatalError)
         impl->rethrowFatal();
     if (through == 0 || through != impl->selectedThrough)
         throw Error("registration flush completion does not match the selected batch");
 
+    uint64_t transactionCommands = 0;
+    uint64_t transactionPaths = 0;
+    uint64_t transactionBytes = 0;
     while (!impl->queue.empty() && impl->queue.front().sequence <= through) {
-        impl->pendingBytes -= impl->queue.front().pendingCharge;
-        impl->pendingPaths -= impl->queue.front().pathCount;
+        const auto & entry = impl->queue.front();
+        transactionCommands = addBytes(transactionCommands, 1);
+        transactionPaths = addBytes(transactionPaths, entry.pathCount);
+        transactionBytes = addBytes(transactionBytes, entry.commandBytes);
+        auto latency = std::max<int64_t>(
+            1, std::chrono::duration_cast<std::chrono::microseconds>(durableAt - entry.acceptedAt).count());
+        impl->totalDurabilityLatencyMicroseconds =
+            addBytes(impl->totalDurabilityLatencyMicroseconds, static_cast<uint64_t>(latency));
+        impl->maxDurabilityLatencyMicroseconds =
+            std::max(impl->maxDurabilityLatencyMicroseconds, static_cast<uint64_t>(latency));
+        impl->pendingBytes -= entry.pendingCharge;
+        impl->pendingPaths -= entry.pathCount;
         impl->queue.pop_front();
     }
+    impl->committedTransactions = addBytes(impl->committedTransactions, 1);
+    impl->committedCommands = addBytes(impl->committedCommands, transactionCommands);
+    impl->committedPathOperations = addBytes(impl->committedPathOperations, transactionPaths);
+    impl->committedBytes = addBytes(impl->committedBytes, transactionBytes);
+    impl->maxTransactionPathOperations = std::max(impl->maxTransactionPathOperations, transactionPaths);
+    impl->maxTransactionBytes = std::max(impl->maxTransactionBytes, transactionBytes);
     eraseVersionedContributions(impl->paths, through);
     eraseSetContributions(impl->referrers, through);
     eraseSetContributions(impl->validDerivers, through);
@@ -987,6 +1027,14 @@ void RegistrationBrokerState::completeFlush(BrokerSequence through)
         impl->requestFlush();
     else
         impl->changed.notify_all();
+}
+
+void RegistrationBrokerState::recordBusyRetry(std::chrono::milliseconds delay)
+{
+    std::lock_guard lock{impl->mutex};
+    impl->busyRetryCount = addBytes(impl->busyRetryCount, 1);
+    impl->busyRetryDelayMilliseconds =
+        addBytes(impl->busyRetryDelayMilliseconds, static_cast<uint64_t>(std::max<int64_t>(0, delay.count())));
 }
 
 bool RegistrationBrokerState::waitForFlushRequest(std::stop_token stopToken)
@@ -1038,6 +1086,7 @@ void RegistrationBrokerState::fail(std::exception_ptr error)
 void RegistrationBrokerState::barrier(BrokerSequence through)
 {
     std::unique_lock lock{impl->mutex};
+    impl->barrierCount = addBytes(impl->barrierCount, 1);
     if (through > impl->lastAccepted)
         throw Error("registration barrier targets a sequence that has not been accepted");
     if (through <= impl->lastFlushed)
@@ -1100,6 +1149,7 @@ uint64_t RegistrationBrokerState::beginMaintenance()
         if (token == 0)
             throw Error("registration broker maintenance token space exhausted");
         impl->maintenanceToken = token;
+        impl->maintenanceCount = addBytes(impl->maintenanceCount, 1);
         return token;
     } catch (...) {
         if (waiting)
@@ -1132,6 +1182,22 @@ RegistrationBrokerStats RegistrationBrokerState::getStats() const
         .lastFlushedSequence = impl->lastFlushed,
         .pendingCommands = impl->queue.size(),
         .pendingBytes = impl->pendingBytes,
+        .acceptedCommands = impl->acceptedCommands,
+        .acceptedPathOperations = impl->acceptedPathOperations,
+        .committedTransactions = impl->committedTransactions,
+        .committedCommands = impl->committedCommands,
+        .committedPathOperations = impl->committedPathOperations,
+        .committedBytes = impl->committedBytes,
+        .maxTransactionPathOperations = impl->maxTransactionPathOperations,
+        .maxTransactionBytes = impl->maxTransactionBytes,
+        .maxPendingBytes = impl->maxPendingBytes,
+        .totalDurabilityLatencyMicroseconds = impl->totalDurabilityLatencyMicroseconds,
+        .maxDurabilityLatencyMicroseconds = impl->maxDurabilityLatencyMicroseconds,
+        .busyRetryCount = impl->busyRetryCount,
+        .busyRetryDelayMilliseconds = impl->busyRetryDelayMilliseconds,
+        .barrierCount = impl->barrierCount,
+        .maintenanceCount = impl->maintenanceCount,
+        .fatal = bool(impl->fatalError),
     };
 }
 

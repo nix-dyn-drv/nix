@@ -178,6 +178,22 @@ TEST_F(RegistrationBrokerProtocolTest, round_trips_every_response_type)
         .lastFlushedSequence = 5,
         .pendingCommands = 4,
         .pendingBytes = 3,
+        .acceptedCommands = 20,
+        .acceptedPathOperations = 40,
+        .committedTransactions = 8,
+        .committedCommands = 18,
+        .committedPathOperations = 36,
+        .committedBytes = 900,
+        .maxTransactionPathOperations = 7,
+        .maxTransactionBytes = 450,
+        .maxPendingBytes = 1200,
+        .totalDurabilityLatencyMicroseconds = 7000,
+        .maxDurabilityLatencyMicroseconds = 800,
+        .busyRetryCount = 2,
+        .busyRetryDelayMilliseconds = 6,
+        .barrierCount = 9,
+        .maintenanceCount = 10,
+        .fatal = true,
     };
     auto decodedStats = roundTripResponse(16, RegistrationBrokerOp::GetStats, expectedStats);
     EXPECT_EQ(decodedStats.epoch, expectedStats.epoch);
@@ -185,6 +201,22 @@ TEST_F(RegistrationBrokerProtocolTest, round_trips_every_response_type)
     EXPECT_EQ(decodedStats.lastFlushedSequence, expectedStats.lastFlushedSequence);
     EXPECT_EQ(decodedStats.pendingCommands, expectedStats.pendingCommands);
     EXPECT_EQ(decodedStats.pendingBytes, expectedStats.pendingBytes);
+    EXPECT_EQ(decodedStats.acceptedCommands, expectedStats.acceptedCommands);
+    EXPECT_EQ(decodedStats.acceptedPathOperations, expectedStats.acceptedPathOperations);
+    EXPECT_EQ(decodedStats.committedTransactions, expectedStats.committedTransactions);
+    EXPECT_EQ(decodedStats.committedCommands, expectedStats.committedCommands);
+    EXPECT_EQ(decodedStats.committedPathOperations, expectedStats.committedPathOperations);
+    EXPECT_EQ(decodedStats.committedBytes, expectedStats.committedBytes);
+    EXPECT_EQ(decodedStats.maxTransactionPathOperations, expectedStats.maxTransactionPathOperations);
+    EXPECT_EQ(decodedStats.maxTransactionBytes, expectedStats.maxTransactionBytes);
+    EXPECT_EQ(decodedStats.maxPendingBytes, expectedStats.maxPendingBytes);
+    EXPECT_EQ(decodedStats.totalDurabilityLatencyMicroseconds, expectedStats.totalDurabilityLatencyMicroseconds);
+    EXPECT_EQ(decodedStats.maxDurabilityLatencyMicroseconds, expectedStats.maxDurabilityLatencyMicroseconds);
+    EXPECT_EQ(decodedStats.busyRetryCount, expectedStats.busyRetryCount);
+    EXPECT_EQ(decodedStats.busyRetryDelayMilliseconds, expectedStats.busyRetryDelayMilliseconds);
+    EXPECT_EQ(decodedStats.barrierCount, expectedStats.barrierCount);
+    EXPECT_EQ(decodedStats.maintenanceCount, expectedStats.maintenanceCount);
+    EXPECT_EQ(decodedStats.fatal, expectedStats.fatal);
     EXPECT_EQ(
         roundTripResponse(17, RegistrationBrokerOp::Quiesce, RegistrationBrokerEmpty{}), (RegistrationBrokerEmpty{}));
 }
