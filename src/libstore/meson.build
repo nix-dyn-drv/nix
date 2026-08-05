@@ -322,6 +322,7 @@ sources = files(
   'posix-fs-canonicalise.cc',
   'profiles.cc',
   'realisation.cc',
+  'registration-command.cc',
   'references.cc',
   'register-library-versions.cc',
   'remote-fs-accessor.cc',

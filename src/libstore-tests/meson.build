@@ -83,6 +83,7 @@ sources = files(
   'path-info.cc',
   'path.cc',
   'realisation.cc',
+  'registration-command.cc',
   'references.cc',
   's3-binary-cache-store.cc',
   's3-url.cc',
