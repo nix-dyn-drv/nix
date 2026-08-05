@@ -25,6 +25,15 @@ EffectivePathRegistration mergePathRegistration(
     return {.info = std::move(info), .disposition = PathRegistrationDisposition::Update};
 }
 
+std::set<Signature> mergeSignatures(
+    const std::set<Signature> & base,
+    const std::set<Signature> & incoming)
+{
+    auto merged = base;
+    merged.insert(incoming.begin(), incoming.end());
+    return merged;
+}
+
 UnkeyedRealisation mergeRealisation(
     std::optional<UnkeyedRealisation> base,
     const UnkeyedRealisation & incoming)
@@ -37,7 +46,7 @@ UnkeyedRealisation mergeRealisation(
             "Trying to register a realisation of '%s', but we already have another one locally.",
             incoming.outPath.to_string());
 
-    base->signatures.insert(incoming.signatures.begin(), incoming.signatures.end());
+    base->signatures = mergeSignatures(base->signatures, incoming.signatures);
     return std::move(*base);
 }
 
@@ -64,14 +73,14 @@ void validateRegistrationGraph(
             cycle->parent.to_string());
 
     auto available = earlierOrDurablePaths;
+    available.insert(paths.begin(), paths.end());
     for (const auto & registration : group.paths) {
         for (const auto & reference : registration.info.references)
-            if (reference != registration.info.path && !available.count(reference))
+            if (!available.count(reference))
                 throw InvalidPath(
-                    "path '%s' references path '%s' which is not registered earlier",
+                    "path '%s' references path '%s' which is not registered",
                     registration.info.path.to_string(),
                     reference.to_string());
-        available.insert(registration.info.path);
     }
 }
 

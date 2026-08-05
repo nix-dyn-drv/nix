@@ -96,6 +96,16 @@ TEST(RegistrationCommand, registration_update_replaces_signatures)
     EXPECT_EQ(result.info.sigs, incoming.sigs);
 }
 
+TEST(RegistrationCommand, add_signatures_unions_existing_and_incoming_signatures)
+{
+    auto existing = std::set<Signature>{signature("original")};
+    auto added = std::set<Signature>{signature("incoming")};
+
+    EXPECT_EQ(
+        mergeSignatures(existing, added),
+        (std::set<Signature>{signature("incoming"), signature("original")}));
+}
+
 TEST(RegistrationCommand, compatible_realisation_unions_signatures)
 {
     UnkeyedRealisation base{.outPath = path("output"), .signatures = {signature("original")}};
@@ -130,7 +140,7 @@ TEST(RegistrationCommand, graph_allows_references_to_earlier_paths_in_the_group)
     EXPECT_NO_THROW(validateRegistrationGraph(group, {}));
 }
 
-TEST(RegistrationCommand, graph_rejects_references_to_later_paths_in_the_group)
+TEST(RegistrationCommand, graph_allows_acyclic_references_to_later_paths_in_the_group)
 {
     auto dependency = pathInfo("dependency");
     auto dependent = pathInfo("dependent");
@@ -142,7 +152,7 @@ TEST(RegistrationCommand, graph_rejects_references_to_later_paths_in_the_group)
         },
     };
 
-    EXPECT_THROW(validateRegistrationGraph(group, {}), Error);
+    EXPECT_NO_THROW(validateRegistrationGraph(group, {}));
 }
 
 TEST(RegistrationCommand, graph_rejects_cycles_within_the_group)

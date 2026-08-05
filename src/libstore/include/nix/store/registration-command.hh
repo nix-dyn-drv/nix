@@ -66,6 +66,10 @@ EffectivePathRegistration mergePathRegistration(
     const ValidPathInfo & incoming,
     time_t acceptedAt);
 
+std::set<Signature> mergeSignatures(
+    const std::set<Signature> & base,
+    const std::set<Signature> & incoming);
+
 UnkeyedRealisation mergeRealisation(
     std::optional<UnkeyedRealisation> base,
     const UnkeyedRealisation & incoming);
