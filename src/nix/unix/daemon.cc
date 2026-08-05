@@ -4,6 +4,7 @@
 #include "nix/cmd/command.hh"
 #include "nix/main/shared.hh"
 #include "nix/store/local-store.hh"
+#include "nix/store/write-back-local-store.hh"
 #include "nix/store/uds-remote-store.hh"
 #include "nix/store/remote-store.hh"
 #include "nix/store/remote-store-connection.hh"
@@ -17,6 +18,7 @@
 #include "nix/store/daemon.hh"
 #include "man-pages.hh"
 #include "nix/util/socket.hh"
+#include "registration-broker-supervisor.hh"
 
 #include <algorithm>
 #include <climits>
@@ -247,7 +249,8 @@ static std::pair<TrustedFlag, std::optional<std::string>> authPeer(const unix::P
 static void daemonLoop(
     ref<const StoreConfig> storeConfig,
     std::optional<TrustedFlag> forceTrustClientOpt,
-    std::filesystem::path socketPath)
+    std::filesystem::path socketPath,
+    RegistrationBrokerSupervisor * brokerSupervisor)
 {
     using namespace nix::daemon;
 
@@ -303,13 +306,18 @@ static void daemonLoop(
                 .activationName = "nix-daemon.socket",
                 .auxiliaryFd = sigChldPipe.pipe.readSide.get(),
                 .onAuxiliaryFdPollin =
-                    [&crashCount]() {
+                    [&crashCount, brokerSupervisor]() {
                         sigChldPipe.drain();
                         /* Reap all dead children. */
                         pid_t pid = -1;
                         int status;
                         while (pid = ::waitpid(/*pid (any child process)=*/-1, &status, WNOHANG), pid > 0) {
                             printInfo("reaped child process %1%, status = %2%", pid, statusToString(status));
+
+                            if (brokerSupervisor && pid == brokerSupervisor->pid()) {
+                                brokerSupervisor->childReaped(status);
+                                throw unix::AbortServeSocket("registration broker exited");
+                            }
 
                             if (!WIFSIGNALED(status))
                                 continue;
@@ -483,6 +491,10 @@ static void runDaemon(
     // Disable caching since the client already does that.
     storeConfig->pathInfoCacheSize = 0;
 
+    std::unique_ptr<RegistrationBrokerSupervisor> brokerSupervisor;
+    if (auto writeBackConfig = std::dynamic_pointer_cast<WriteBackLocalStoreConfig>(storeConfig.get_ptr()))
+        brokerSupervisor = std::make_unique<RegistrationBrokerSupervisor>(ref{std::move(writeBackConfig)});
+
     std::visit(
         overloaded{
             [&](StdIO) {
@@ -517,7 +529,7 @@ static void runDaemon(
                         "daemon socket path %s is the same as the store's socket path; this will fail",
                         PathFmt(socketPath));
 
-                daemonLoop(storeConfig, forceTrustClientOpt, std::move(socketPath));
+                daemonLoop(storeConfig, forceTrustClientOpt, std::move(socketPath), brokerSupervisor.get());
             },
         },
         mode);

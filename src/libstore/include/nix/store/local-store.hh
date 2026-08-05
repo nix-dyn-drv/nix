@@ -24,6 +24,7 @@ enum class LocalStoreDatabaseAccess {
 };
 
 class RegistrationBrokerDatabase;
+struct WriteBackLocalStore;
 
 /**
  * Nix store and database schema version.
@@ -210,13 +211,18 @@ private:
     std::optional<UnkeyedRealisation> queryRealisationForRegistrationBroker(const DrvOutput & id);
     PreparedDerivationOutputs prepareDerivationOutputsForRegistrationBroker(const ValidPathInfo & info);
     void commitPreparedRegistrationCommandsOnce(std::span<const PreparedRegistrationCommand> commands);
+    void setBrokerClientMaintenanceWrites(bool enabled);
 
     friend class RegistrationBrokerDatabase;
+    friend struct WriteBackLocalStore;
 
     /**
      * Lock file used for upgrading.
      */
     AutoCloseFD globalLock;
+
+    /** Shared for ordinary local stores; excluded by a write-back daemon epoch. */
+    AutoCloseFD writeBackModeLock;
 
     struct State
     {

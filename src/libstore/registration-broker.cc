@@ -490,11 +490,14 @@ struct RegistrationBrokerServer::Impl
                     if (maintenanceToken)
                         throw Error("connection already owns a registration broker maintenance lease");
                     auto token = state.beginMaintenance();
+                    lockFile(gcLock.get(), ltNone, false);
                     maintenanceToken = token;
                     return RegistrationBrokerMaintenanceLease{token};
                 } else if constexpr (std::is_same_v<T, RegistrationBrokerEndMaintenance>) {
                     if (!maintenanceToken || *maintenanceToken != value.token)
                         throw Error("connection does not own the registration broker maintenance token");
+                    if (!lockFile(gcLock.get(), ltRead, true))
+                        throw Error("could not reacquire registration broker GC protection");
                     state.endMaintenance(value.token);
                     maintenanceToken.reset();
                     return RegistrationBrokerEmpty{};

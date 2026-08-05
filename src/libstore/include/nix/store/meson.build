@@ -62,6 +62,7 @@ headers = [ config_pub_h ] + files(
   'local-overlay-store.hh',
   'local-settings.hh',
   'local-store.hh',
+  'write-back-local-store.hh',
   'log-store.hh',
   'machines.hh',
   'make-content-addressed.hh',

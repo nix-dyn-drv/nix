@@ -27,7 +27,7 @@ void MissingExperimentalFeature::anchor() {}
  * feature, we either have no issue at all if few features are not added
  * at the end of the list, or a proper merge conflict if they are.
  */
-constexpr size_t numXpFeatures = 1 + static_cast<size_t>(Xp::BLAKE3Hashes);
+constexpr size_t numXpFeatures = 1 + static_cast<size_t>(Xp::WriteBackStore);
 
 constexpr std::array<ExperimentalFeatureDetails, numXpFeatures> xpFeatureDetails = {{
     {
@@ -280,6 +280,16 @@ constexpr std::array<ExperimentalFeatureDetails, numXpFeatures> xpFeatureDetails
             Enables support for BLAKE3 hashes.
         )",
         .trackingUrl = "https://github.com/NixOS/nix/milestone/60",
+    },
+    {
+        .tag = Xp::WriteBackStore,
+        .name = "write-back-store",
+        .description = R"(
+            Enable the experimental daemon-wide write-back local store. Path
+            metadata is accepted by a daemon-owned broker and committed to
+            SQLite asynchronously by one coalescing writer.
+        )",
+        .trackingUrl = "https://github.com/NixOS/nix/issues",
     },
 }};
 

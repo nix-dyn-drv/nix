@@ -163,6 +163,13 @@ LocalStore::LocalStore(ref<const Config> config, LocalStoreDatabaseAccess databa
     createDirs(profilesDir);
     createDirs(tempRootsDir);
     createDirs(dbDir);
+
+    if (databaseAccess == LocalStoreDatabaseAccess::Ordinary && !config->readOnly) {
+        writeBackModeLock = openLockFile(dbDir / "write-back-mode.lock", true);
+        if (!lockFile(writeBackModeLock.get(), ltRead, false))
+            throw Error(
+                "cannot open the ordinary local store while a local-writeback daemon epoch is active");
+    }
     auto gcRootsDir = config->stateDir.get() / "gcroots";
     const auto & localSettings = config->getLocalSettings();
     const auto & gcSettings = localSettings.getGCSettings();
@@ -894,6 +901,13 @@ std::optional<ValidPathInfo> LocalStore::queryPathInfoForRegistrationBroker(cons
 bool LocalStore::isValidPathForRegistrationBroker(const StorePath & path)
 {
     return retrySQLite<bool>([&] { return isValidPath_(*_state->lock(), path); });
+}
+
+void LocalStore::setBrokerClientMaintenanceWrites(bool enabled)
+{
+    if (databaseAccess != LocalStoreDatabaseAccess::BrokerClient)
+        throw Error("maintenance write mode is only valid for a write-back broker client store");
+    _state->lock()->db.exec(enabled ? "pragma query_only = 0" : "pragma query_only = 1");
 }
 
 std::optional<UnkeyedRealisation> LocalStore::queryRealisationForRegistrationBroker(const DrvOutput & id)

@@ -302,6 +302,7 @@ sources = files(
   'local-fs-store.cc',
   'local-gc.cc',
   'local-overlay-store.cc',
+  'write-back-local-store.cc',
   'local-store.cc',
   'log-store.cc',
   'machines.cc',
