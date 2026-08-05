@@ -183,6 +183,11 @@ public:
 
     SQLiteError(const char * path, const char * errMsg, int errNo, int extendedErrNo, int offset, HintFmt && hf);
 
+    int sqliteCode() const noexcept
+    {
+        return errNo;
+    }
+
 protected:
 
     template<typename... Args>

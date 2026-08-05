@@ -39,7 +39,7 @@ struct FlushBatch
     BrokerSequence through = 0;
     std::vector<PreparedRegistrationCommand> commands;
     uint64_t pathCount = 0;
-    uint64_t estimatedBytes = 0;
+    uint64_t serializedBytes = 0;
 
     bool empty() const noexcept
     {
@@ -92,11 +92,13 @@ public:
     FlushBatch selectFlushBatch(bool force);
     void completeFlush(BrokerSequence through);
     void completeFlush(BrokerSequence through, std::chrono::steady_clock::time_point durableAt);
-    void recordBusyRetry(std::chrono::milliseconds delay);
+    void recordBusyRetry();
+    void recordBusyRetryDelay(std::chrono::milliseconds elapsed);
     bool waitForFlushRequest(std::stop_token stopToken = {});
     void notifyFlushWaiters();
 
     void fail(std::exception_ptr error);
+    void abortFlusher(std::exception_ptr error);
     void barrier(BrokerSequence through);
     void quiesce();
 

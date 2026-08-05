@@ -46,12 +46,10 @@ void SQLiteBusy::anchor() {}
     auto path = sqlite3_db_filename(db, nullptr);
     auto errMsg = sqlite3_errmsg(db);
 
-    if (err == SQLITE_BUSY || err == SQLITE_LOCKED || err == SQLITE_PROTOCOL) {
+    if (err == SQLITE_BUSY || err == SQLITE_PROTOCOL) {
         auto exp = SQLiteBusy(path, errMsg, err, exterr, offset, std::move(hf));
         exp.err.msg = HintFmt(
-            err == SQLITE_PROTOCOL ? "SQLite database '%s' is busy (SQLITE_PROTOCOL)"
-            : err == SQLITE_LOCKED ? "SQLite database '%s' is busy (SQLITE_LOCKED)"
-                                   : "SQLite database '%s' is busy",
+            err == SQLITE_PROTOCOL ? "SQLite database '%s' is busy (SQLITE_PROTOCOL)" : "SQLite database '%s' is busy",
             path ? path : "(in-memory)");
         throw std::move(exp);
     } else

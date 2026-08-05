@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include <sqlite3.h>
+
 #include "nix/store/sqlite.hh"
 
 namespace nix {
@@ -70,6 +72,8 @@ RegistrationBrokerFlusher::~RegistrationBrokerFlusher()
     retryChanged.notify_all();
     if (writerThread.joinable())
         writerThread.join();
+    state.abortFlusher(
+        std::make_exception_ptr(Error("registration broker flusher stopped while registration work was pending")));
 }
 
 bool RegistrationBrokerFlusher::waitForRetry(std::stop_token stopToken, std::chrono::milliseconds delay)
@@ -96,10 +100,15 @@ void RegistrationBrokerFlusher::run(std::stop_token stopToken) noexcept
             uint64_t attempt = 1;
             while (!stopToken.stop_requested()) {
                 auto retry = [&] {
-                    state.recordBusyRetry(retryDelay);
+                    state.recordBusyRetry();
                     if (testHooks.beforeRetryDelay)
                         testHooks.beforeRetryDelay(retryDelay);
-                    if (!waitForRetry(stopToken, retryDelay))
+                    auto waitStarted = std::chrono::steady_clock::now();
+                    auto keepRetrying = waitForRetry(stopToken, retryDelay);
+                    state.recordBusyRetryDelay(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - waitStarted));
+                    if (!keepRetrying)
                         return false;
                     if (retryDelay < config.retryMaxDelay) {
                         auto remaining = config.retryMaxDelay - retryDelay;
@@ -133,6 +142,11 @@ void RegistrationBrokerFlusher::run(std::stop_token stopToken) noexcept
                         stats.lastFlushedSequence);
                     break;
                 } catch (SQLiteBusy &) {
+                    if (!retry())
+                        return;
+                } catch (SQLiteError & error) {
+                    if (error.sqliteCode() != SQLITE_LOCKED)
+                        throw;
                     if (!retry())
                         return;
                 }

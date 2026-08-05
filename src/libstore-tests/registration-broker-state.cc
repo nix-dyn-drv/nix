@@ -136,6 +136,25 @@ void commitPathBatch(FakeAdmissionSource & source, const FlushBatch & batch)
                 source.putPath(registration.info);
 }
 
+uint64_t encodedPreparedCommandBytes(const StoreDirConfig & store, const PreparedRegistrationCommand & command)
+{
+    return std::visit(
+        [&](const auto & value) {
+            using T = std::decay_t<decltype(value)>;
+            auto frame = [&] {
+                if constexpr (std::is_same_v<T, PreparedPathRegistrationGroup>)
+                    return makeRegistrationBrokerRequest(
+                        store, 1, RegistrationBrokerAcceptPathRegistrationGroup{value});
+                else if constexpr (std::is_same_v<T, PreparedRealisationBatch>)
+                    return makeRegistrationBrokerRequest(store, 1, RegistrationBrokerAcceptRealisationBatch{value});
+                else
+                    return makeRegistrationBrokerRequest(store, 1, RegistrationBrokerAddSignatures{value});
+            }();
+            return frame.payload.size() + 3 * sizeof(uint64_t);
+        },
+        command);
+}
+
 } // namespace
 
 TEST(RegistrationBrokerState, assigns_one_global_strictly_increasing_sequence)
@@ -153,6 +172,94 @@ TEST(RegistrationBrokerState, assigns_one_global_strictly_increasing_sequence)
     EXPECT_EQ(second, 2);
     EXPECT_EQ(third, 3);
     EXPECT_EQ(state.getStats().lastAcceptedSequence, 3);
+}
+
+TEST(RegistrationBrokerState, serialized_command_bytes_match_real_encoder_for_every_mutation_variant)
+{
+    FakeAdmissionSource source;
+    auto durable = pathInfo("encoded-durable");
+    auto output = pathInfo("encoded-output");
+    source.putPath(durable);
+    source.putPath(output);
+    auto inserted = pathInfo("encoded-inserted");
+    Realisation realisation{
+        UnkeyedRealisation{.outPath = output.path, .signatures = {signature("realisation-encoded", 73)}},
+        DrvOutput{path("encoded-producer.drv"), "out"},
+    };
+    RegistrationBrokerState state{81};
+    state.acceptPathRegistrationGroup({{inserted.path, inserted}}, source);
+    state.acceptRealisationBatch({realisation}, source);
+    state.addSignatures(durable.path, {signature("signature-encoded", 91)}, source);
+
+    auto batch = state.selectFlushBatch(true);
+    ASSERT_EQ(batch.commands.size(), 3);
+    ASSERT_TRUE(std::holds_alternative<PreparedPathRegistrationGroup>(batch.commands[0]));
+    ASSERT_TRUE(std::holds_alternative<PreparedRealisationBatch>(batch.commands[1]));
+    ASSERT_TRUE(std::holds_alternative<AddSignaturesCommand>(batch.commands[2]));
+    StoreDirConfig store{"/nix/store"};
+    uint64_t exactBytes = 0;
+    for (const auto & command : batch.commands)
+        exactBytes += encodedPreparedCommandBytes(store, command);
+    EXPECT_EQ(batch.serializedBytes, exactBytes);
+
+    state.completeFlush(batch.through);
+    auto stats = state.getStats();
+    EXPECT_EQ(stats.committedBytes, exactBytes);
+    EXPECT_EQ(stats.maxTransactionBytes, exactBytes);
+}
+
+TEST(RegistrationBrokerState, exact_byte_soft_limit_keeps_a_multi_path_group_whole)
+{
+    FakeAdmissionSource source;
+    auto durable = pathInfo("boundary-durable");
+    auto output = pathInfo("boundary-output");
+    source.putPath(durable);
+    source.putPath(output);
+    auto firstPath = pathInfo("boundary-first");
+    auto secondPath = pathInfo("boundary-second");
+    ValidPathInfos group{{firstPath.path, firstPath}, {secondPath.path, secondPath}};
+    Realisation realisation{
+        UnkeyedRealisation{.outPath = output.path, .signatures = {signature("boundary-realisation", 37)}},
+        DrvOutput{path("boundary-producer.drv"), "out"},
+    };
+    auto addedSignatures = std::set{signature("boundary-signature", 53)};
+
+    RegistrationBrokerState probe{82};
+    probe.acceptPathRegistrationGroup(group, source);
+    probe.acceptRealisationBatch({realisation}, source);
+    probe.addSignatures(durable.path, addedSignatures, source);
+    auto probeBatch = probe.selectFlushBatch(true);
+    ASSERT_EQ(probeBatch.commands.size(), 3);
+    StoreDirConfig store{"/nix/store"};
+    std::vector<uint64_t> exactBytes;
+    for (const auto & command : probeBatch.commands)
+        exactBytes.push_back(encodedPreparedCommandBytes(store, command));
+
+    RegistrationBrokerLimits limits;
+    limits.transactionBytes = exactBytes[0] + exactBytes[1];
+    RegistrationBrokerState bounded{83, limits};
+    bounded.acceptPathRegistrationGroup(group, source);
+    bounded.acceptRealisationBatch({realisation}, source);
+    bounded.addSignatures(durable.path, addedSignatures, source);
+
+    auto firstBatch = bounded.selectFlushBatch(true);
+    ASSERT_EQ(firstBatch.commands.size(), 2);
+    EXPECT_EQ(firstBatch.pathCount, 3);
+    EXPECT_EQ(firstBatch.serializedBytes, limits.transactionBytes);
+    EXPECT_EQ(firstBatch.through, 2);
+    bounded.completeFlush(firstBatch.through);
+
+    auto secondBatch = bounded.selectFlushBatch(true);
+    ASSERT_EQ(secondBatch.commands.size(), 1);
+    EXPECT_EQ(secondBatch.serializedBytes, exactBytes[2]);
+    EXPECT_EQ(secondBatch.through, 3);
+    bounded.completeFlush(secondBatch.through);
+
+    auto stats = bounded.getStats();
+    auto exactTotal = exactBytes[0] + exactBytes[1] + exactBytes[2];
+    EXPECT_EQ(stats.committedTransactions, 2);
+    EXPECT_EQ(stats.committedBytes, exactTotal);
+    EXPECT_EQ(stats.maxTransactionBytes, std::max(limits.transactionBytes, exactBytes[2]));
 }
 
 TEST(RegistrationBrokerState, publishes_every_pending_query_index_atomically)
@@ -573,13 +680,12 @@ TEST(RegistrationBrokerState, fallback_frame_measurement_matches_real_encoder_fo
 
     {
         ValidPathInfos infos{{durable.path, durable}};
-        RegistrationBrokerRequest request{RegistrationBrokerAcceptPathRegistrationGroup{
-            PreparedPathRegistrationGroup{
-                .paths = {{
-                    .info = durable,
-                    .disposition = PathRegistrationDisposition::Insert,
-                }},
-            }}};
+        RegistrationBrokerRequest request{RegistrationBrokerAcceptPathRegistrationGroup{PreparedPathRegistrationGroup{
+            .paths = {{
+                .info = durable,
+                .disposition = PathRegistrationDisposition::Insert,
+            }},
+        }}};
         auto frame = makeRegistrationBrokerRequest(store, 1, request);
         auto encodedBodyBytes = frame.payload.size() + 3 * sizeof(uint64_t);
         auto & group = std::get<RegistrationBrokerAcceptPathRegistrationGroup>(request).group;
@@ -642,13 +748,14 @@ TEST(RegistrationBrokerState, fallback_frame_bound_includes_generated_realisatio
         std::set<Signature> signatures;
         if (n == 0)
             signatures.insert(signature("payload", 49'700'000));
-        batch.realisations.push_back(Realisation{
-            UnkeyedRealisation{
-                .outPath = output.path,
-                .signatures = std::move(signatures),
-            },
-            DrvOutput{drvPath, "o" + std::string(4 - suffix.size(), '0') + suffix},
-        });
+        batch.realisations.push_back(
+            Realisation{
+                UnkeyedRealisation{
+                    .outPath = output.path,
+                    .signatures = std::move(signatures),
+                },
+                DrvOutput{drvPath, "o" + std::string(4 - suffix.size(), '0') + suffix},
+            });
     }
 
     RegistrationBrokerRequest request{RegistrationBrokerAcceptRealisationBatch{std::move(batch)}};
@@ -657,16 +764,14 @@ TEST(RegistrationBrokerState, fallback_frame_bound_includes_generated_realisatio
     auto inputBodyBytes = inputFrame.payload.size() + 3 * sizeof(uint64_t);
     EXPECT_GT(inputBodyBytes, maxRegistrationBrokerFrameSize - (1ULL << 20));
     EXPECT_LE(inputBodyBytes, maxRegistrationBrokerFrameSize);
-    EXPECT_EQ(
-        measureRegistrationBrokerRealisationFrameBody(store, prepared.realisations), inputBodyBytes);
+    EXPECT_EQ(measureRegistrationBrokerRealisationFrameBody(store, prepared.realisations), inputBodyBytes);
     inputFrame.payload.clear();
     inputFrame.payload.shrink_to_fit();
 
     for (const auto & realisation : prepared.realisations)
         prepared.pathPrerequisites.insert_or_assign(realisation.id, outputSequence);
     EXPECT_THROW(makeRegistrationBrokerRequest(store, 2, request), Error);
-    EXPECT_EQ(
-        measureRegistrationBrokerRealisationFrameBody(store, prepared), maxRegistrationBrokerFrameSize + 1);
+    EXPECT_EQ(measureRegistrationBrokerRealisationFrameBody(store, prepared), maxRegistrationBrokerFrameSize + 1);
 
     EXPECT_THROW(state.acceptRealisationBatch(prepared.realisations, source), Error);
     EXPECT_EQ(state.getStats().lastAcceptedSequence, outputSequence);
@@ -674,9 +779,7 @@ TEST(RegistrationBrokerState, fallback_frame_bound_includes_generated_realisatio
     RegistrationBrokerState certifiedState{1};
     auto certifiedOutputSequence = certifiedState.acceptPathRegistrationGroup({{output.path, output}}, source);
     EXPECT_THROW(
-        certifiedState.acceptRealisationBatch(
-            std::move(prepared.realisations), source, inputBodyBytes),
-        Error);
+        certifiedState.acceptRealisationBatch(std::move(prepared.realisations), source, inputBodyBytes), Error);
     EXPECT_EQ(certifiedState.getStats().lastAcceptedSequence, certifiedOutputSequence);
 }
 

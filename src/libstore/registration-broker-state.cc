@@ -168,7 +168,7 @@ struct RegistrationBrokerState::Impl
         std::map<StorePath, PathEffect> pathEffects;
         std::map<DrvOutput, Realisation> realisationEffects;
         uint64_t pathCount;
-        uint64_t commandBytes;
+        uint64_t serializedBytes;
         uint64_t pendingCharge;
         std::chrono::steady_clock::time_point acceptedAt;
     };
@@ -628,7 +628,8 @@ BrokerSequence RegistrationBrokerState::acceptPathRegistrationGroup(
                 pendingCharge = addBytes(pendingCharge, estimatePathIndex(effect.info, effect.staticOutputs));
             auto preparationWatermark = impl->lastAccepted;
             lock.unlock();
-            impl->checkFrameBound(measureRegistrationBrokerPathRegistrationFrameBody(impl->store, group), std::nullopt);
+            auto serializedBytes = measureRegistrationBrokerPathRegistrationFrameBody(impl->store, group);
+            impl->checkFrameBound(serializedBytes, std::nullopt);
             impl->checkPendingBound(pendingCharge);
             lock.lock();
             impl->checkAdmissionState();
@@ -638,7 +639,6 @@ BrokerSequence RegistrationBrokerState::acceptPathRegistrationGroup(
                 continue;
 
             auto sequence = impl->nextSequence();
-            auto estimatedBytes = group.estimatedBytes;
             PreparedRegistrationCommand command{std::move(group)};
             impl->publish(
                 Impl::QueueEntry{
@@ -646,7 +646,7 @@ BrokerSequence RegistrationBrokerState::acceptPathRegistrationGroup(
                     .command = std::move(command),
                     .pathEffects = std::move(effects),
                     .pathCount = infos.size(),
-                    .commandBytes = estimatedBytes,
+                    .serializedBytes = serializedBytes,
                     .pendingCharge = pendingCharge,
                     .acceptedAt = std::chrono::steady_clock::now(),
                 });
@@ -751,7 +751,8 @@ BrokerSequence RegistrationBrokerState::acceptRealisationBatch(
                 pendingCharge = addBytes(pendingCharge, estimateRealisationIndex(effect));
             auto preparationWatermark = impl->lastAccepted;
             lock.unlock();
-            impl->checkFrameBound(measureRegistrationBrokerRealisationFrameBody(impl->store, batch), std::nullopt);
+            auto serializedBytes = measureRegistrationBrokerRealisationFrameBody(impl->store, batch);
+            impl->checkFrameBound(serializedBytes, std::nullopt);
             impl->checkPendingBound(pendingCharge);
             lock.lock();
             impl->checkAdmissionState();
@@ -762,7 +763,6 @@ BrokerSequence RegistrationBrokerState::acceptRealisationBatch(
 
             auto sequence = impl->nextSequence();
             auto pathCount = batch.realisations.size();
-            auto estimatedBytes = batch.estimatedBytes;
             PreparedRegistrationCommand command{std::move(batch)};
             impl->publish(
                 Impl::QueueEntry{
@@ -770,7 +770,7 @@ BrokerSequence RegistrationBrokerState::acceptRealisationBatch(
                     .command = std::move(command),
                     .realisationEffects = std::move(effects),
                     .pathCount = pathCount,
-                    .commandBytes = estimatedBytes,
+                    .serializedBytes = serializedBytes,
                     .pendingCharge = pendingCharge,
                     .acceptedAt = std::chrono::steady_clock::now(),
                 });
@@ -797,9 +797,8 @@ BrokerSequence RegistrationBrokerState::addSignatures(
     std::optional<uint64_t> encodedFrameBytes)
 {
     auto estimatedBytes = estimateSignatureCommand(path, signatures);
-    impl->checkFrameBound(
-        encodedFrameBytes ? 0 : measureRegistrationBrokerAddSignaturesFrameBody(impl->store, path, signatures),
-        encodedFrameBytes);
+    auto serializedBytes = measureRegistrationBrokerAddSignaturesFrameBody(impl->store, path, signatures);
+    impl->checkFrameBound(serializedBytes, encodedFrameBytes);
     impl->checkPendingBound(estimatedBytes);
     impl->beginAdmission();
     bool reservation = true;
@@ -866,7 +865,7 @@ BrokerSequence RegistrationBrokerState::addSignatures(
                     .command = std::move(command),
                     .pathEffects = std::move(effects),
                     .pathCount = 1,
-                    .commandBytes = estimatedBytes,
+                    .serializedBytes = serializedBytes,
                     .pendingCharge = pendingCharge,
                     .acceptedAt = std::chrono::steady_clock::now(),
                 });
@@ -959,13 +958,13 @@ FlushBatch RegistrationBrokerState::selectFlushBatch(bool force)
     FlushBatch result;
     for (const auto & entry : impl->queue) {
         auto nextPaths = addBytes(result.pathCount, entry.pathCount);
-        auto nextBytes = addBytes(result.estimatedBytes, entry.commandBytes);
+        auto nextBytes = addBytes(result.serializedBytes, entry.serializedBytes);
         if (!result.empty() && (nextPaths > impl->limits.transactionPaths || nextBytes > impl->limits.transactionBytes))
             break;
         result.commands.push_back(entry.command);
         result.through = entry.sequence;
         result.pathCount = nextPaths;
-        result.estimatedBytes = nextBytes;
+        result.serializedBytes = nextBytes;
     }
     impl->selectedThrough = result.through;
     return result;
@@ -991,7 +990,7 @@ void RegistrationBrokerState::completeFlush(BrokerSequence through, std::chrono:
         const auto & entry = impl->queue.front();
         transactionCommands = addBytes(transactionCommands, 1);
         transactionPaths = addBytes(transactionPaths, entry.pathCount);
-        transactionBytes = addBytes(transactionBytes, entry.commandBytes);
+        transactionBytes = addBytes(transactionBytes, entry.serializedBytes);
         auto latency = std::max<int64_t>(
             1, std::chrono::duration_cast<std::chrono::microseconds>(durableAt - entry.acceptedAt).count());
         impl->totalDurabilityLatencyMicroseconds =
@@ -1029,12 +1028,17 @@ void RegistrationBrokerState::completeFlush(BrokerSequence through, std::chrono:
         impl->changed.notify_all();
 }
 
-void RegistrationBrokerState::recordBusyRetry(std::chrono::milliseconds delay)
+void RegistrationBrokerState::recordBusyRetry()
 {
     std::lock_guard lock{impl->mutex};
     impl->busyRetryCount = addBytes(impl->busyRetryCount, 1);
+}
+
+void RegistrationBrokerState::recordBusyRetryDelay(std::chrono::milliseconds elapsed)
+{
+    std::lock_guard lock{impl->mutex};
     impl->busyRetryDelayMilliseconds =
-        addBytes(impl->busyRetryDelayMilliseconds, static_cast<uint64_t>(std::max<int64_t>(0, delay.count())));
+        addBytes(impl->busyRetryDelayMilliseconds, static_cast<uint64_t>(std::max<int64_t>(0, elapsed.count())));
 }
 
 bool RegistrationBrokerState::waitForFlushRequest(std::stop_token stopToken)
@@ -1078,8 +1082,22 @@ void RegistrationBrokerState::notifyFlushWaiters()
 void RegistrationBrokerState::fail(std::exception_ptr error)
 {
     std::lock_guard lock{impl->mutex};
+    impl->selectedThrough = 0;
     if (!impl->fatalError)
         impl->fatalError = error ? std::move(error) : std::make_exception_ptr(Error("registration broker failed"));
+    impl->changed.notify_all();
+}
+
+void RegistrationBrokerState::abortFlusher(std::exception_ptr error)
+{
+    std::lock_guard lock{impl->mutex};
+    if (!impl->queue.empty() || impl->selectedThrough != 0 || impl->activeReservations != 0) {
+        impl->selectedThrough = 0;
+        impl->forcedThrough = 0;
+        if (!impl->fatalError)
+            impl->fatalError =
+                error ? std::move(error) : std::make_exception_ptr(Error("registration broker flusher stopped"));
+    }
     impl->changed.notify_all();
 }
 

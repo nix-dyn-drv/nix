@@ -59,6 +59,21 @@ bool waitUntil(Predicate predicate, std::chrono::milliseconds timeout = 5s)
     return predicate();
 }
 
+class SharedSQLiteCacheScope
+{
+public:
+    SharedSQLiteCacheScope()
+    {
+        if (sqlite3_enable_shared_cache(1) != SQLITE_OK)
+            throw Error("enabling SQLite shared cache for test");
+    }
+
+    ~SharedSQLiteCacheScope()
+    {
+        sqlite3_enable_shared_cache(0);
+    }
+};
+
 } // namespace
 
 TEST(RegistrationBrokerDatabase, one_writer_coalesces_several_groups_and_live_readers_see_the_commit)
@@ -376,25 +391,14 @@ TEST(RegistrationBrokerFlusher, exponential_retry_delay_is_capped)
     std::lock_guard lock{delaysMutex};
     EXPECT_EQ(delays, (std::vector{1ms, 2ms, 4ms, 4ms}));
     EXPECT_EQ(state.getStats().busyRetryCount, 4);
-    EXPECT_EQ(state.getStats().busyRetryDelayMilliseconds, 11);
+    EXPECT_GE(state.getStats().busyRetryDelayMilliseconds, 11);
+    EXPECT_LT(state.getStats().busyRetryDelayMilliseconds, 1'000);
     EXPECT_EQ(state.getStats().committedTransactions, 1);
 }
 
 TEST(RegistrationBrokerFlusher, retries_sqlite_locked_without_losing_the_selected_prefix)
 {
-    struct SharedCacheScope
-    {
-        SharedCacheScope()
-        {
-            if (sqlite3_enable_shared_cache(1) != SQLITE_OK)
-                throw Error("enabling SQLite shared cache for test");
-        }
-
-        ~SharedCacheScope()
-        {
-            sqlite3_enable_shared_cache(0);
-        }
-    } sharedCache;
+    SharedSQLiteCacheScope sharedCache;
 
     TemporaryBrokerStore temporary;
     auto database = temporary.database();
@@ -431,6 +435,41 @@ TEST(RegistrationBrokerFlusher, retries_sqlite_locked_without_losing_the_selecte
     EXPECT_TRUE(temporary.ordinary->isValidPath(info.path));
 }
 
+TEST(RegistrationBrokerDatabase, ordinary_retry_sqlite_surfaces_locked_without_looping)
+{
+    SharedSQLiteCacheScope sharedCache;
+    TemporaryBrokerStore temporary;
+    SQLite blocker{
+        temporary.ordinary->dbDir / "db.sqlite", {.mode = SQLiteOpenMode::NoCreate, .useWAL = settings.useSQLiteWAL}};
+    SQLite ordinary{
+        temporary.ordinary->dbDir / "db.sqlite", {.mode = SQLiteOpenMode::NoCreate, .useWAL = settings.useSQLiteWAL}};
+    ASSERT_EQ(sqlite3_busy_timeout(ordinary, 0), SQLITE_OK);
+    blocker.exec("begin");
+    SQLiteStmt holdTableLock{blocker, "select path from ValidPaths"};
+    auto heldQuery = holdTableLock.use();
+    (void) heldQuery.next();
+    SQLiteStmt write{ordinary, "delete from ValidPaths where path = ?"};
+    std::atomic<uint64_t> attempts{0};
+
+    auto ordinaryResult = std::async(std::launch::async, [&] {
+        try {
+            retrySQLite<void>([&] {
+                ++attempts;
+                write.use().apply("/nix/store/ordinary-locked").exec();
+            });
+            return false;
+        } catch (SQLiteError &) {
+            return true;
+        }
+    });
+    auto statusWhileLocked = ordinaryResult.wait_for(100ms);
+    blocker.exec("rollback");
+
+    EXPECT_EQ(statusWhileLocked, std::future_status::ready);
+    EXPECT_TRUE(ordinaryResult.get());
+    EXPECT_EQ(attempts, 1);
+}
+
 TEST(RegistrationBrokerFlusher, shutdown_interrupts_retry_wait_and_joins_the_only_writer)
 {
     TemporaryBrokerStore temporary;
@@ -438,8 +477,14 @@ TEST(RegistrationBrokerFlusher, shutdown_interrupts_retry_wait_and_joins_the_onl
     RegistrationBrokerLimits limits;
     limits.flushPaths = 1;
     RegistrationBrokerState state{112, temporary.ordinary->storeDir, limits};
+    std::binary_semaphore retryWaitEntered{0};
+    std::chrono::steady_clock::time_point retryWaitStarted;
     RegistrationBrokerFlusherTestHooks hooks;
     hooks.injectCommitFailure = [](uint64_t) { return RegistrationBrokerInjectedCommitFailure::Busy; };
+    hooks.beforeRetryDelay = [&](std::chrono::milliseconds) {
+        retryWaitStarted = std::chrono::steady_clock::now();
+        retryWaitEntered.release();
+    };
     RegistrationBrokerFlusherConfig config;
     config.retryInitialDelay = 1h;
     config.retryMaxDelay = 1h;
@@ -447,15 +492,221 @@ TEST(RegistrationBrokerFlusher, shutdown_interrupts_retry_wait_and_joins_the_onl
 
     auto info = pathInfo(*temporary.ordinary, "shutdown-retry");
     state.acceptPathRegistrationGroup({{info.path, info}}, database);
-    ASSERT_TRUE(waitUntil([&] { return state.getStats().busyRetryCount != 0; }));
+    retryWaitEntered.acquire();
+    EXPECT_EQ(state.getStats().busyRetryCount, 1);
 
     auto shutdownStarted = std::chrono::steady_clock::now();
     flusher.reset();
-    EXPECT_LT(std::chrono::steady_clock::now() - shutdownStarted, 100ms);
-    EXPECT_FALSE(state.getStats().fatal);
-    EXPECT_EQ(state.getStats().lastFlushedSequence, 0);
-    EXPECT_EQ(state.getStats().pendingCommands, 1);
+    auto shutdownFinished = std::chrono::steady_clock::now();
+    EXPECT_LT(shutdownFinished - shutdownStarted, 100ms);
+    auto actualRetryWait = std::chrono::duration_cast<std::chrono::milliseconds>(shutdownFinished - retryWaitStarted);
+    auto stats = state.getStats();
+    EXPECT_LE(stats.busyRetryDelayMilliseconds, static_cast<uint64_t>(actualRetryWait.count() + 1));
+    EXPECT_LT(stats.busyRetryDelayMilliseconds, 1'000);
+    EXPECT_TRUE(stats.fatal);
+    EXPECT_EQ(stats.lastFlushedSequence, 0);
+    EXPECT_EQ(stats.pendingCommands, 1);
     EXPECT_TRUE(state.queryPendingValidity(info.path));
+}
+
+TEST(RegistrationBrokerFlusher, aborting_shutdown_wakes_a_concurrent_barrier_with_terminal_error)
+{
+    TemporaryBrokerStore temporary;
+    auto database = temporary.database();
+    RegistrationBrokerLimits limits;
+    limits.flushDelay = 1h;
+    RegistrationBrokerState state{115, temporary.ordinary->storeDir, limits};
+    std::binary_semaphore retryWaitEntered{0};
+    RegistrationBrokerFlusherTestHooks hooks;
+    hooks.injectCommitFailure = [](uint64_t) { return RegistrationBrokerInjectedCommitFailure::Busy; };
+    hooks.beforeRetryDelay = [&](std::chrono::milliseconds) { retryWaitEntered.release(); };
+    RegistrationBrokerFlusherConfig config;
+    config.retryInitialDelay = 1h;
+    config.retryMaxDelay = 1h;
+    auto info = pathInfo(*temporary.ordinary, "shutdown-barrier");
+    state.acceptPathRegistrationGroup({{info.path, info}}, database);
+    auto barrier = std::async(std::launch::async, [&] {
+        try {
+            state.barrier(1);
+            return false;
+        } catch (Error &) {
+            return true;
+        }
+    });
+    auto flusher = std::make_unique<RegistrationBrokerFlusher>(state, database, config, hooks);
+    retryWaitEntered.acquire();
+
+    flusher.reset();
+    auto fatalAfterShutdown = state.getStats().fatal;
+    auto status = barrier.wait_for(1s);
+    if (status != std::future_status::ready) {
+        state.fail(std::make_exception_ptr(Error("test cleanup after non-terminal flusher shutdown")));
+        ASSERT_EQ(barrier.wait_for(1s), std::future_status::ready);
+    }
+    EXPECT_TRUE(fatalAfterShutdown);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_TRUE(barrier.get());
+}
+
+TEST(RegistrationBrokerFlusher, aborting_shutdown_wakes_a_concurrent_maintenance_waiter_with_terminal_error)
+{
+    TemporaryBrokerStore temporary;
+    auto database = temporary.database();
+    RegistrationBrokerLimits limits;
+    limits.flushDelay = 1h;
+    RegistrationBrokerState state{116, temporary.ordinary->storeDir, limits};
+    std::binary_semaphore retryWaitEntered{0};
+    RegistrationBrokerFlusherTestHooks hooks;
+    hooks.injectCommitFailure = [](uint64_t) { return RegistrationBrokerInjectedCommitFailure::Busy; };
+    hooks.beforeRetryDelay = [&](std::chrono::milliseconds) { retryWaitEntered.release(); };
+    RegistrationBrokerFlusherConfig config;
+    config.retryInitialDelay = 1h;
+    config.retryMaxDelay = 1h;
+    auto info = pathInfo(*temporary.ordinary, "shutdown-maintenance");
+    state.acceptPathRegistrationGroup({{info.path, info}}, database);
+    auto maintenance = std::async(std::launch::async, [&] {
+        try {
+            (void) state.beginMaintenance();
+            return false;
+        } catch (Error &) {
+            return true;
+        }
+    });
+    auto flusher = std::make_unique<RegistrationBrokerFlusher>(state, database, config, hooks);
+    retryWaitEntered.acquire();
+
+    flusher.reset();
+    auto fatalAfterShutdown = state.getStats().fatal;
+    auto status = maintenance.wait_for(1s);
+    if (status != std::future_status::ready) {
+        state.fail(std::make_exception_ptr(Error("test cleanup after non-terminal flusher shutdown")));
+        ASSERT_EQ(maintenance.wait_for(1s), std::future_status::ready);
+    }
+    EXPECT_TRUE(fatalAfterShutdown);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_TRUE(maintenance.get());
+}
+
+TEST(RegistrationBrokerFlusher, replacement_observes_terminal_state_after_abandoning_selected_work)
+{
+    TemporaryBrokerStore temporary;
+    auto database = temporary.database();
+    RegistrationBrokerLimits limits;
+    limits.flushPaths = 1;
+    RegistrationBrokerState state{117, temporary.ordinary->storeDir, limits};
+    std::binary_semaphore retryWaitEntered{0};
+    RegistrationBrokerFlusherTestHooks hooks;
+    hooks.injectCommitFailure = [](uint64_t) { return RegistrationBrokerInjectedCommitFailure::Busy; };
+    hooks.beforeRetryDelay = [&](std::chrono::milliseconds) { retryWaitEntered.release(); };
+    RegistrationBrokerFlusherConfig config;
+    config.retryInitialDelay = 1h;
+    config.retryMaxDelay = 1h;
+
+    {
+        RegistrationBrokerFlusher flusher{state, database, config, hooks};
+        auto info = pathInfo(*temporary.ordinary, "shutdown-replacement");
+        state.acceptPathRegistrationGroup({{info.path, info}}, database);
+        retryWaitEntered.acquire();
+    }
+
+    auto fatalAfterShutdown = state.getStats().fatal;
+    auto terminalForReplacement = !state.waitForFlushRequest();
+    if (!terminalForReplacement)
+        state.fail(std::make_exception_ptr(Error("test cleanup after non-terminal flusher shutdown")));
+    {
+        RegistrationBrokerFlusher replacement{state, database};
+    }
+    EXPECT_TRUE(fatalAfterShutdown);
+    EXPECT_TRUE(terminalForReplacement);
+    EXPECT_THROW(state.barrier(1), Error);
+}
+
+TEST(RegistrationBrokerFlusher, aborting_shutdown_rejects_an_out_of_lock_admission_before_it_can_publish)
+{
+    TemporaryBrokerStore temporary;
+    auto database = temporary.database();
+    RegistrationBrokerState state{119, temporary.ordinary->storeDir, {}};
+    std::binary_semaphore queryEntered{0};
+    std::binary_semaphore releaseQuery{0};
+
+    struct GatedAdmissionSource : RegistrationBrokerAdmissionSource
+    {
+        RegistrationBrokerDatabase & database;
+        std::binary_semaphore & queryEntered;
+        std::binary_semaphore & releaseQuery;
+
+        GatedAdmissionSource(
+            RegistrationBrokerDatabase & database,
+            std::binary_semaphore & queryEntered,
+            std::binary_semaphore & releaseQuery)
+            : database{database}
+            , queryEntered{queryEntered}
+            , releaseQuery{releaseQuery}
+        {
+        }
+
+        std::optional<ValidPathInfo> queryPathInfo(const StorePath & path) override
+        {
+            queryEntered.release();
+            releaseQuery.acquire();
+            return database.queryPathInfo(path);
+        }
+
+        bool isValidPath(const StorePath & path) override
+        {
+            return database.isValidPath(path);
+        }
+
+        std::optional<UnkeyedRealisation> queryRealisation(const DrvOutput & id) override
+        {
+            return database.queryRealisation(id);
+        }
+
+        PreparedDerivationOutputs prepareDerivationOutputs(const ValidPathInfo & info) override
+        {
+            return database.prepareDerivationOutputs(info);
+        }
+    } source{database, queryEntered, releaseQuery};
+
+    auto flusher = std::make_unique<RegistrationBrokerFlusher>(state, database);
+    auto info = pathInfo(*temporary.ordinary, "shutdown-admission");
+    auto admission = std::async(std::launch::async, [&] {
+        try {
+            (void) state.acceptPathRegistrationGroup({{info.path, info}}, source);
+            return false;
+        } catch (Error &) {
+            return true;
+        }
+    });
+    queryEntered.acquire();
+
+    flusher.reset();
+    auto fatalAfterShutdown = state.getStats().fatal;
+    releaseQuery.release();
+
+    EXPECT_TRUE(fatalAfterShutdown);
+    EXPECT_TRUE(admission.get());
+    EXPECT_EQ(state.getStats().lastAcceptedSequence, 0);
+    EXPECT_EQ(state.getStats().pendingCommands, 0);
+}
+
+TEST(RegistrationBrokerFlusher, orderly_drained_quiesce_stops_without_terminal_error)
+{
+    TemporaryBrokerStore temporary;
+    auto database = temporary.database();
+    RegistrationBrokerState state{118, temporary.ordinary->storeDir, {}};
+    {
+        RegistrationBrokerFlusher flusher{state, database};
+        auto info = pathInfo(*temporary.ordinary, "orderly-shutdown");
+        state.acceptPathRegistrationGroup({{info.path, info}}, database);
+        state.barrier(1);
+        state.quiesce();
+    }
+
+    auto stats = state.getStats();
+    EXPECT_FALSE(stats.fatal);
+    EXPECT_EQ(stats.lastFlushedSequence, 1);
+    EXPECT_EQ(stats.pendingCommands, 0);
 }
 
 TEST(RegistrationBrokerFlusher, permanent_writer_failure_is_fatal_and_never_evicts_uncommitted_work)
