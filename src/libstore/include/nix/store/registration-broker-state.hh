@@ -7,6 +7,7 @@
 #include <optional>
 #include <set>
 #include <stop_token>
+#include <string>
 #include <vector>
 
 #include "nix/store/registration-broker-protocol.hh"
@@ -53,6 +54,7 @@ class RegistrationBrokerState
 
 public:
     explicit RegistrationBrokerState(uint64_t epoch, RegistrationBrokerLimits limits = {});
+    RegistrationBrokerState(uint64_t epoch, std::string storeDir, RegistrationBrokerLimits limits = {});
     ~RegistrationBrokerState();
 
     RegistrationBrokerState(const RegistrationBrokerState &) = delete;

@@ -252,6 +252,17 @@ RegistrationBrokerFrame makeRegistrationBrokerRequest(
 RegistrationBrokerRequest
 readRegistrationBrokerRequest(const StoreDirConfig & store, const RegistrationBrokerFrame & frame);
 
+/**
+ * Count the exact request-frame body produced by the protocol writer without
+ * allocating the complete encoded frame. Values above the protocol limit are
+ * reported as `maxRegistrationBrokerFrameSize + 1`.
+ */
+uint64_t measureRegistrationBrokerPathRegistrationFrameBody(const StoreDirConfig & store, const ValidPathInfos & infos);
+uint64_t measureRegistrationBrokerRealisationFrameBody(
+    const StoreDirConfig & store, const std::vector<Realisation> & realisations);
+uint64_t measureRegistrationBrokerAddSignaturesFrameBody(
+    const StoreDirConfig & store, const StorePath & path, const std::set<Signature> & signatures);
+
 RegistrationBrokerFrame makeRegistrationBrokerResponse(
     const StoreDirConfig & store,
     uint64_t requestId,

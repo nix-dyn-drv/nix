@@ -3,9 +3,15 @@
 #include <barrier>
 #include <chrono>
 #include <future>
+#include <fstream>
 #include <mutex>
 #include <semaphore>
 #include <thread>
+
+#if defined(__linux__) && defined(__GLIBC__)
+#  include <malloc.h>
+#  include <unistd.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -28,6 +34,31 @@ Signature signature(std::string keyName, size_t size = 64)
 {
     return {.keyName = std::move(keyName), .sig = std::string(size, '\0')};
 }
+
+std::set<Signature> highCardinalitySignatures(size_t count, size_t signatureBytes)
+{
+    std::set<Signature> signatures;
+    for (size_t n = 0; n < count; ++n) {
+        auto suffix = std::to_string(n);
+        signatures.insert(signature("k" + std::string(7 - suffix.size(), '0') + suffix, signatureBytes));
+    }
+    return signatures;
+}
+
+#if defined(__linux__) && defined(__GLIBC__)
+std::optional<uint64_t> residentMemoryBytes()
+{
+    std::ifstream statm{"/proc/self/statm"};
+    uint64_t virtualPages;
+    uint64_t residentPages;
+    if (!(statm >> virtualPages >> residentPages))
+        return std::nullopt;
+    auto pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0)
+        return std::nullopt;
+    return residentPages * static_cast<uint64_t>(pageSize);
+}
+#endif
 
 ValidPathInfo pathInfo(std::string_view name, char hashCharacter = 'g')
 {
@@ -531,6 +562,86 @@ TEST(RegistrationBrokerState, rejects_hard_command_and_frame_bounds_before_seque
     EXPECT_EQ(
         certifiedState.addSignatures(durable.path, {signature("at-boundary")}, source, maxRegistrationBrokerFrameSize),
         1);
+}
+
+TEST(RegistrationBrokerState, fallback_frame_measurement_matches_real_encoder_for_high_cardinality_commands)
+{
+    FakeAdmissionSource source;
+    auto durable = pathInfo("durable");
+    source.putPath(durable);
+    StoreDirConfig store{durable.storeDir};
+
+    {
+        RegistrationBrokerRequest request{RegistrationBrokerAddSignatures{AddSignaturesCommand{
+            .path = durable.path,
+            .signatures = highCardinalitySignatures(512, 98'283),
+            .estimatedBytes = 0,
+        }}};
+        auto frame = makeRegistrationBrokerRequest(store, 1, request);
+        auto encodedBodyBytes = frame.payload.size() + 3 * sizeof(uint64_t);
+        EXPECT_GT(encodedBodyBytes, maxRegistrationBrokerFrameSize - 8'192);
+        EXPECT_LE(encodedBodyBytes, maxRegistrationBrokerFrameSize);
+        auto & command = std::get<RegistrationBrokerAddSignatures>(request).command;
+        EXPECT_EQ(
+            measureRegistrationBrokerAddSignaturesFrameBody(store, command.path, command.signatures), encodedBodyBytes);
+        frame.payload.clear();
+        frame.payload.shrink_to_fit();
+
+        RegistrationBrokerState state{1};
+        EXPECT_EQ(state.addSignatures(command.path, std::move(command.signatures), source), 1);
+    }
+
+    {
+        RegistrationBrokerRequest request{RegistrationBrokerAddSignatures{AddSignaturesCommand{
+            .path = durable.path,
+            .signatures = highCardinalitySignatures(512, 98'295),
+            .estimatedBytes = 0,
+        }}};
+        EXPECT_THROW(makeRegistrationBrokerRequest(store, 2, request), Error);
+
+        RegistrationBrokerState state{1};
+        auto & command = std::get<RegistrationBrokerAddSignatures>(request).command;
+        EXPECT_EQ(
+            measureRegistrationBrokerAddSignaturesFrameBody(store, command.path, command.signatures),
+            maxRegistrationBrokerFrameSize + 1);
+        EXPECT_THROW(state.addSignatures(command.path, std::move(command.signatures), source), Error);
+        EXPECT_EQ(state.getStats().lastAcceptedSequence, 0);
+    }
+}
+
+TEST(RegistrationBrokerState, accumulated_payloads_fit_within_the_reported_pending_memory_bound)
+{
+#if !defined(__linux__) || !defined(__GLIBC__)
+    GTEST_SKIP() << "resident-memory accounting requires procfs and glibc malloc trimming";
+#else
+    FakeAdmissionSource source;
+    auto output = pathInfo("payload-output");
+    source.putPath(output);
+    RegistrationBrokerState state{1};
+    malloc_trim(0);
+    auto before = residentMemoryBytes();
+    ASSERT_TRUE(before);
+
+    constexpr size_t commandCount = 12;
+    constexpr size_t signatureBytes = 4ULL << 20;
+    for (size_t n = 0; n < commandCount; ++n) {
+        auto id = DrvOutput{path("payload-producer-" + std::to_string(n) + ".drv"), "out"};
+        state.acceptRealisationBatch(
+            {Realisation{
+                UnkeyedRealisation{
+                    .outPath = output.path,
+                    .signatures = {signature("payload-" + std::to_string(n), signatureBytes)},
+                },
+                id}},
+            source);
+    }
+
+    auto after = residentMemoryBytes();
+    ASSERT_TRUE(after);
+    auto residentGrowth = *after > *before ? *after - *before : 0;
+    constexpr uint64_t allocatorTolerance = 8ULL << 20;
+    EXPECT_LE(residentGrowth, state.getStats().pendingBytes + allocatorTolerance);
+#endif
 }
 
 TEST(RegistrationBrokerState, blocked_producer_resumes_only_below_three_quarters_and_queries_stay_live)

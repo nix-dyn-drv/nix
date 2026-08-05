@@ -16,6 +16,21 @@ const WorkerProto::Version workerVersion{
 
 constexpr uint64_t maxCollectionSize = maxRegistrationBrokerFrameSize;
 
+struct FrameSizeExceeded
+{};
+
+struct FrameSizeSink : Sink
+{
+    uint64_t bytes = 0;
+
+    void operator()(std::string_view data) override
+    {
+        if (data.size() > maxRegistrationBrokerFrameSize - bytes)
+            throw FrameSizeExceeded{};
+        bytes += data.size();
+    }
+};
+
 bool isKnownOperation(uint64_t operation)
 {
     return operation >= static_cast<uint64_t>(RegistrationBrokerOp::Handshake)
@@ -207,16 +222,34 @@ std::optional<StorePath> readOptionalPath(const StoreDirConfig & store, StringSo
     }
 }
 
+template<typename Range, typename GetInfo, typename GetDisposition>
+void writeGroupRange(
+    const StoreDirConfig & store,
+    Sink & sink,
+    const Range & paths,
+    GetInfo getInfo,
+    GetDisposition getDisposition,
+    uint64_t estimatedBytes)
+{
+    if (paths.size() > maxCollectionSize)
+        throw Error("registration broker collection is too large");
+    sink << paths.size();
+    for (const auto & path : paths) {
+        WorkerProto::write(store, {.to = sink, .version = workerVersion}, getInfo(path));
+        sink << static_cast<uint8_t>(getDisposition(path));
+    }
+    sink << estimatedBytes;
+}
+
 void writeGroup(const StoreDirConfig & store, Sink & sink, const PreparedPathRegistrationGroup & group)
 {
-    if (group.paths.size() > maxCollectionSize)
-        throw Error("registration broker collection is too large");
-    sink << group.paths.size();
-    for (const auto & path : group.paths) {
-        WorkerProto::write(store, {.to = sink, .version = workerVersion}, path.info);
-        sink << static_cast<uint8_t>(path.disposition);
-    }
-    sink << group.estimatedBytes;
+    writeGroupRange(
+        store,
+        sink,
+        group.paths,
+        [](const PreparedPathRegistration & path) -> const ValidPathInfo & { return path.info; },
+        [](const PreparedPathRegistration & path) { return path.disposition; },
+        group.estimatedBytes);
 }
 
 PreparedPathRegistrationGroup readGroup(const StoreDirConfig & store, StringSource & source)
@@ -240,17 +273,27 @@ PreparedPathRegistrationGroup readGroup(const StoreDirConfig & store, StringSour
     return group;
 }
 
-void writeBatch(const StoreDirConfig & store, Sink & sink, const PreparedRealisationBatch & batch)
+void writeBatchFields(
+    const StoreDirConfig & store,
+    Sink & sink,
+    const std::vector<Realisation> & realisations,
+    const std::map<DrvOutput, BrokerSequence> & pathPrerequisites,
+    uint64_t estimatedBytes)
 {
-    writeVector(store, sink, batch.realisations);
-    if (batch.pathPrerequisites.size() > maxCollectionSize)
+    writeVector(store, sink, realisations);
+    if (pathPrerequisites.size() > maxCollectionSize)
         throw Error("registration broker collection is too large");
-    sink << batch.pathPrerequisites.size();
-    for (const auto & [path, sequence] : batch.pathPrerequisites) {
+    sink << pathPrerequisites.size();
+    for (const auto & [path, sequence] : pathPrerequisites) {
         WorkerProto::write(store, {.to = sink, .version = workerVersion}, path);
         sink << sequence;
     }
-    sink << batch.estimatedBytes;
+    sink << estimatedBytes;
+}
+
+void writeBatch(const StoreDirConfig & store, Sink & sink, const PreparedRealisationBatch & batch)
+{
+    writeBatchFields(store, sink, batch.realisations, batch.pathPrerequisites, batch.estimatedBytes);
 }
 
 PreparedRealisationBatch readBatch(const StoreDirConfig & store, StringSource & source)
@@ -265,11 +308,21 @@ PreparedRealisationBatch readBatch(const StoreDirConfig & store, StringSource & 
     return batch;
 }
 
+void writeSignatureFields(
+    const StoreDirConfig & store,
+    Sink & sink,
+    const StorePath & path,
+    const std::set<Signature> & signatures,
+    uint64_t estimatedBytes)
+{
+    writePath(store, sink, path);
+    writeSet(store, sink, signatures);
+    sink << estimatedBytes;
+}
+
 void writeSignatures(const StoreDirConfig & store, Sink & sink, const AddSignaturesCommand & command)
 {
-    writePath(store, sink, command.path);
-    writeSet(store, sink, command.signatures);
-    sink << command.estimatedBytes;
+    writeSignatureFields(store, sink, command.path, command.signatures, command.estimatedBytes);
 }
 
 AddSignaturesCommand readSignatures(const StoreDirConfig & store, StringSource & source)
@@ -358,6 +411,51 @@ bool responseMatchesOperation(RegistrationBrokerOp operation, const Registration
         response);
 }
 
+void writeRequestPayload(const StoreDirConfig & store, Sink & sink, const RegistrationBrokerRequest & request)
+{
+    std::visit(
+        [&](const auto & value) {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, RegistrationBrokerHandshake>) {
+                sink << value.version << value.storeDir << value.stateDir << value.cookie << value.epoch;
+            } else if constexpr (std::is_same_v<T, RegistrationBrokerAcceptPathRegistrationGroup>) {
+                writeGroup(store, sink, value.group);
+            } else if constexpr (std::is_same_v<T, RegistrationBrokerAcceptRealisationBatch>) {
+                writeBatch(store, sink, value.batch);
+            } else if constexpr (std::is_same_v<T, RegistrationBrokerAddSignatures>) {
+                writeSignatures(store, sink, value.command);
+            } else if constexpr (std::is_same_v<T, RegistrationBrokerQueryPendingHashPart>) {
+                if (value.hashPart.size() > maxRegistrationBrokerFrameSize)
+                    throw Error("registration broker string is too large");
+                sink << value.hashPart;
+            } else if constexpr (std::is_same_v<T, RegistrationBrokerQueryPendingRealisation>) {
+                WorkerProto::write(store, {.to = sink, .version = workerVersion}, value.id);
+            } else if constexpr (std::is_same_v<T, RegistrationBrokerEndMaintenance>) {
+                sink << value.token;
+            } else if constexpr (
+                !std::is_same_v<T, RegistrationBrokerSnapshotPendingPaths>
+                && !std::is_same_v<T, RegistrationBrokerBarrier>
+                && !std::is_same_v<T, RegistrationBrokerBeginMaintenance>
+                && !std::is_same_v<T, RegistrationBrokerGetStats> && !std::is_same_v<T, RegistrationBrokerQuiesce>) {
+                writePath(store, sink, value.path);
+            }
+        },
+        request);
+}
+
+template<typename WritePayload>
+uint64_t measureRequestBody(RegistrationBrokerOp operation, WritePayload writePayload)
+{
+    FrameSizeSink sink;
+    try {
+        sink << registrationBrokerProtocolVersion << uint64_t{0} << static_cast<uint64_t>(operation);
+        writePayload(sink);
+        return sink.bytes;
+    } catch (FrameSizeExceeded &) {
+        return maxRegistrationBrokerFrameSize + 1;
+    }
+}
+
 template<typename F>
 RegistrationBrokerFrame makePayload(uint64_t requestId, RegistrationBrokerOp operation, F && write)
 {
@@ -415,36 +513,35 @@ RegistrationBrokerFrame makeRegistrationBrokerRequest(
     const StoreDirConfig & store, uint64_t requestId, const RegistrationBrokerRequest & request)
 {
     auto operation = requestOperation(request);
-    return makePayload(requestId, operation, [&](Sink & sink) {
-        std::visit(
-            [&](const auto & value) {
-                using T = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<T, RegistrationBrokerHandshake>) {
-                    sink << value.version << value.storeDir << value.stateDir << value.cookie << value.epoch;
-                } else if constexpr (std::is_same_v<T, RegistrationBrokerAcceptPathRegistrationGroup>) {
-                    writeGroup(store, sink, value.group);
-                } else if constexpr (std::is_same_v<T, RegistrationBrokerAcceptRealisationBatch>) {
-                    writeBatch(store, sink, value.batch);
-                } else if constexpr (std::is_same_v<T, RegistrationBrokerAddSignatures>) {
-                    writeSignatures(store, sink, value.command);
-                } else if constexpr (std::is_same_v<T, RegistrationBrokerQueryPendingHashPart>) {
-                    if (value.hashPart.size() > maxRegistrationBrokerFrameSize)
-                        throw Error("registration broker string is too large");
-                    sink << value.hashPart;
-                } else if constexpr (std::is_same_v<T, RegistrationBrokerQueryPendingRealisation>) {
-                    WorkerProto::write(store, {.to = sink, .version = workerVersion}, value.id);
-                } else if constexpr (std::is_same_v<T, RegistrationBrokerEndMaintenance>) {
-                    sink << value.token;
-                } else if constexpr (
-                    !std::is_same_v<T, RegistrationBrokerSnapshotPendingPaths>
-                    && !std::is_same_v<T, RegistrationBrokerBarrier>
-                    && !std::is_same_v<T, RegistrationBrokerBeginMaintenance>
-                    && !std::is_same_v<T, RegistrationBrokerGetStats>
-                    && !std::is_same_v<T, RegistrationBrokerQuiesce>) {
-                    writePath(store, sink, value.path);
-                }
-            },
-            request);
+    return makePayload(requestId, operation, [&](Sink & sink) { writeRequestPayload(store, sink, request); });
+}
+
+uint64_t measureRegistrationBrokerPathRegistrationFrameBody(const StoreDirConfig & store, const ValidPathInfos & infos)
+{
+    return measureRequestBody(RegistrationBrokerOp::AcceptPathRegistrationGroup, [&](Sink & sink) {
+        writeGroupRange(
+            store,
+            sink,
+            infos,
+            [](const auto & path) -> const ValidPathInfo & { return path.second; },
+            [](const auto &) { return PathRegistrationDisposition::Insert; },
+            0);
+    });
+}
+
+uint64_t measureRegistrationBrokerRealisationFrameBody(
+    const StoreDirConfig & store, const std::vector<Realisation> & realisations)
+{
+    return measureRequestBody(RegistrationBrokerOp::AcceptRealisationBatch, [&](Sink & sink) {
+        writeBatchFields(store, sink, realisations, {}, 0);
+    });
+}
+
+uint64_t measureRegistrationBrokerAddSignaturesFrameBody(
+    const StoreDirConfig & store, const StorePath & path, const std::set<Signature> & signatures)
+{
+    return measureRequestBody(RegistrationBrokerOp::AddSignatures, [&](Sink & sink) {
+        writeSignatureFields(store, sink, path, signatures, 0);
     });
 }
 

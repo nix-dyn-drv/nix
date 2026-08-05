@@ -175,6 +175,8 @@ struct RegistrationBrokerState::Impl
 
     uint64_t epoch;
     RegistrationBrokerLimits limits;
+    std::string storeDir;
+    StoreDirConfig store;
 
     mutable std::mutex mutex;
     std::condition_variable_any changed;
@@ -208,9 +210,11 @@ struct RegistrationBrokerState::Impl
     std::optional<uint64_t> maintenanceToken;
     uint64_t nextMaintenanceToken = 1;
 
-    Impl(uint64_t epoch, RegistrationBrokerLimits limits)
+    Impl(uint64_t epoch, RegistrationBrokerLimits limits, std::string storeDir)
         : epoch(epoch)
         , limits(limits)
+        , storeDir(std::move(storeDir))
+        , store{this->storeDir}
     {
         if (epoch == 0)
             throw Error("registration broker epoch must be non-zero");
@@ -318,10 +322,9 @@ struct RegistrationBrokerState::Impl
         return false;
     }
 
-    void checkFrameBound(uint64_t estimatedBytes, std::optional<uint64_t> encodedFrameBytes) const
+    void checkFrameBound(uint64_t measuredBytes, std::optional<uint64_t> encodedFrameBytes) const
     {
-        constexpr uint64_t frameEnvelopeBytes = 128;
-        auto bytes = encodedFrameBytes.value_or(addBytes(estimatedBytes, frameEnvelopeBytes));
+        auto bytes = encodedFrameBytes.value_or(measuredBytes);
         if (bytes > maxRegistrationBrokerFrameSize)
             throw Error(
                 "registration command is too large for the broker frame limit (%d bytes)",
@@ -365,6 +368,8 @@ struct RegistrationBrokerState::Impl
                 addPathContribution(sequence, effect);
             for (const auto & [id, effect] : entry.realisationEffects)
                 realisations[id].emplace(sequence, effect);
+            entry.pathEffects.clear();
+            entry.realisationEffects.clear();
             queue.push_back(std::move(entry));
         } catch (...) {
             eraseVersionedContribution(paths, sequence);
@@ -402,7 +407,12 @@ struct RegistrationBrokerState::Impl
 };
 
 RegistrationBrokerState::RegistrationBrokerState(uint64_t epoch, RegistrationBrokerLimits limits)
-    : impl(std::make_unique<Impl>(epoch, limits))
+    : RegistrationBrokerState(epoch, "/nix/store", limits)
+{
+}
+
+RegistrationBrokerState::RegistrationBrokerState(uint64_t epoch, std::string storeDir, RegistrationBrokerLimits limits)
+    : impl(std::make_unique<Impl>(epoch, limits, std::move(storeDir)))
 {
 }
 
@@ -428,7 +438,9 @@ BrokerSequence RegistrationBrokerState::acceptPathRegistrationGroup(
             throw Error("cannot register path '%s' because its NAR hash is not SHA-256", info.path.to_string());
         rawBytes = addBytes(rawBytes, estimatePathRegistration(info, {}));
     }
-    impl->checkFrameBound(rawBytes, encodedFrameBytes);
+    impl->checkFrameBound(
+        encodedFrameBytes ? 0 : measureRegistrationBrokerPathRegistrationFrameBody(impl->store, infos),
+        encodedFrameBytes);
     impl->checkPendingBound(rawBytes);
 
     impl->beginAdmission();
@@ -596,7 +608,6 @@ BrokerSequence RegistrationBrokerState::acceptPathRegistrationGroup(
             uint64_t pendingCharge = group.estimatedBytes;
             for (const auto & [_, effect] : effects)
                 pendingCharge = addBytes(pendingCharge, estimatePathIndex(effect.info, effect.staticOutputs));
-            impl->checkFrameBound(group.estimatedBytes, encodedFrameBytes);
             impl->checkPendingBound(pendingCharge);
             if (!impl->reserveCapacityOrWait(lock, pendingCharge))
                 continue;
@@ -640,7 +651,9 @@ BrokerSequence RegistrationBrokerState::acceptRealisationBatch(
     uint64_t rawBytes = 0;
     for (const auto & realisation : incomingRealisations)
         rawBytes = addBytes(rawBytes, estimateRealisation(realisation));
-    impl->checkFrameBound(rawBytes, encodedFrameBytes);
+    impl->checkFrameBound(
+        encodedFrameBytes ? 0 : measureRegistrationBrokerRealisationFrameBody(impl->store, incomingRealisations),
+        encodedFrameBytes);
     impl->checkPendingBound(rawBytes);
 
     impl->beginAdmission();
@@ -711,7 +724,6 @@ BrokerSequence RegistrationBrokerState::acceptRealisationBatch(
             uint64_t pendingCharge = batch.estimatedBytes;
             for (const auto & [_, effect] : effects)
                 pendingCharge = addBytes(pendingCharge, estimateRealisationIndex(effect));
-            impl->checkFrameBound(batch.estimatedBytes, encodedFrameBytes);
             impl->checkPendingBound(pendingCharge);
             if (!impl->reserveCapacityOrWait(lock, pendingCharge))
                 continue;
@@ -753,7 +765,9 @@ BrokerSequence RegistrationBrokerState::addSignatures(
     std::optional<uint64_t> encodedFrameBytes)
 {
     auto estimatedBytes = estimateSignatureCommand(path, signatures);
-    impl->checkFrameBound(estimatedBytes, encodedFrameBytes);
+    impl->checkFrameBound(
+        encodedFrameBytes ? 0 : measureRegistrationBrokerAddSignaturesFrameBody(impl->store, path, signatures),
+        encodedFrameBytes);
     impl->checkPendingBound(estimatedBytes);
     impl->beginAdmission();
     bool reservation = true;
