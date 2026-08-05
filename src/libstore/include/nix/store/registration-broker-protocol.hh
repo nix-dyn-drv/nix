@@ -117,11 +117,23 @@ struct RegistrationBrokerQueryPendingRealisation
 
 struct RegistrationBrokerBarrier
 {
+    BrokerSequence target = 0;
     bool operator==(const RegistrationBrokerBarrier &) const = default;
 };
 
+enum class MaintenanceKind : uint64_t {
+    Generic = 0,
+    GarbageCollect,
+    VerifyStore,
+    Vacuum,
+    DeleteBuildTrace,
+};
+
+using MaintenanceToken = uint64_t;
+
 struct RegistrationBrokerBeginMaintenance
 {
+    MaintenanceKind kind = MaintenanceKind::Generic;
     bool operator==(const RegistrationBrokerBeginMaintenance &) const = default;
 };
 
@@ -239,6 +251,14 @@ struct RegistrationBrokerEmpty
     bool operator==(const RegistrationBrokerEmpty &) const = default;
 };
 
+struct RegistrationBrokerErrorResponse
+{
+    uint64_t status;
+    std::string message;
+
+    bool operator==(const RegistrationBrokerErrorResponse &) const = default;
+};
+
 using RegistrationBrokerResponse = std::variant<
     RegistrationBrokerHandshakeResponse,
     RegistrationBrokerAccepted,
@@ -250,7 +270,8 @@ using RegistrationBrokerResponse = std::variant<
     RegistrationBrokerRealisation,
     RegistrationBrokerMaintenanceLease,
     RegistrationBrokerStats,
-    RegistrationBrokerEmpty>;
+    RegistrationBrokerEmpty,
+    RegistrationBrokerErrorResponse>;
 
 /** Connection-local validation; transport owners decide when to reset it. */
 class RegistrationBrokerRequestIdValidator

@@ -926,6 +926,16 @@ TEST(RegistrationBrokerState, quiesce_and_fatal_failure_wake_all_waiters)
     EXPECT_THROW(failed.addSignatures(info.path, {}, source), Error);
 }
 
+TEST(RegistrationBrokerState, fatal_waiter_is_notified_by_failure)
+{
+    RegistrationBrokerState state{1};
+    auto waiter = std::async(std::launch::async, [&] { return state.waitForFatal(); });
+
+    state.fail(std::make_exception_ptr(Error("writer failed")));
+
+    EXPECT_TRUE(waiter.get());
+}
+
 TEST(RegistrationBrokerState, maintenance_drains_reservations_and_serialises_leases)
 {
     FakeAdmissionSource source;

@@ -1101,6 +1101,13 @@ void RegistrationBrokerState::abortFlusher(std::exception_ptr error)
     impl->changed.notify_all();
 }
 
+bool RegistrationBrokerState::waitForFatal(std::stop_token stopToken)
+{
+    std::unique_lock lock{impl->mutex};
+    impl->changed.wait(lock, stopToken, [&] { return bool(impl->fatalError); });
+    return bool(impl->fatalError);
+}
+
 void RegistrationBrokerState::barrier(BrokerSequence through)
 {
     std::unique_lock lock{impl->mutex};

@@ -99,6 +99,7 @@ public:
 
     void fail(std::exception_ptr error);
     void abortFlusher(std::exception_ptr error);
+    bool waitForFatal(std::stop_token stopToken = {});
     void barrier(BrokerSequence through);
     void quiesce();
 

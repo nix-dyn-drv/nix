@@ -88,6 +88,7 @@ sources = files(
   'registration-broker-protocol.cc',
   'registration-broker-database.cc',
   'registration-broker-state.cc',
+  'registration-broker.cc',
   'registration-command.cc',
   's3-binary-cache-store.cc',
   's3-url.cc',

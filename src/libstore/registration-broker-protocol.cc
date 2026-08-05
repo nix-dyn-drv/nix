@@ -45,6 +45,14 @@ RegistrationBrokerOp readOperation(Source & source)
     return static_cast<RegistrationBrokerOp>(operation);
 }
 
+MaintenanceKind readMaintenanceKind(Source & source)
+{
+    auto kind = readNum<uint64_t>(source);
+    if (kind > static_cast<uint64_t>(MaintenanceKind::DeleteBuildTrace))
+        throw Error("unknown registration broker maintenance kind %d", kind);
+    return static_cast<MaintenanceKind>(kind);
+}
+
 size_t remaining(const StringSource & source)
 {
     return source.s.size() - source.pos;
@@ -380,7 +388,9 @@ bool responseMatchesOperation(RegistrationBrokerOp operation, const Registration
 {
     return std::visit(
         [operation]<typename T>(const T &) {
-            if constexpr (std::is_same_v<T, RegistrationBrokerHandshakeResponse>)
+            if constexpr (std::is_same_v<T, RegistrationBrokerErrorResponse>)
+                return true;
+            else if constexpr (std::is_same_v<T, RegistrationBrokerHandshakeResponse>)
                 return operation == RegistrationBrokerOp::Handshake;
             else if constexpr (std::is_same_v<T, RegistrationBrokerAccepted>)
                 return operation == RegistrationBrokerOp::AcceptPathRegistrationGroup
@@ -430,12 +440,14 @@ void writeRequestPayload(const StoreDirConfig & store, Sink & sink, const Regist
                 sink << value.hashPart;
             } else if constexpr (std::is_same_v<T, RegistrationBrokerQueryPendingRealisation>) {
                 WorkerProto::write(store, {.to = sink, .version = workerVersion}, value.id);
+            } else if constexpr (std::is_same_v<T, RegistrationBrokerBarrier>) {
+                sink << value.target;
+            } else if constexpr (std::is_same_v<T, RegistrationBrokerBeginMaintenance>) {
+                sink << static_cast<uint64_t>(value.kind);
             } else if constexpr (std::is_same_v<T, RegistrationBrokerEndMaintenance>) {
                 sink << value.token;
             } else if constexpr (
                 !std::is_same_v<T, RegistrationBrokerSnapshotPendingPaths>
-                && !std::is_same_v<T, RegistrationBrokerBarrier>
-                && !std::is_same_v<T, RegistrationBrokerBeginMaintenance>
                 && !std::is_same_v<T, RegistrationBrokerGetStats> && !std::is_same_v<T, RegistrationBrokerQuiesce>) {
                 writePath(store, sink, value.path);
             }
@@ -601,9 +613,9 @@ readRegistrationBrokerRequest(const StoreDirConfig & store, const RegistrationBr
         case RegistrationBrokerOp::QueryPendingRealisation:
             return RegistrationBrokerRequest{RegistrationBrokerQueryPendingRealisation{readDrvOutput(store, source)}};
         case RegistrationBrokerOp::Barrier:
-            return RegistrationBrokerRequest{RegistrationBrokerBarrier{}};
+            return RegistrationBrokerRequest{RegistrationBrokerBarrier{readNum<uint64_t>(source)}};
         case RegistrationBrokerOp::BeginMaintenance:
-            return RegistrationBrokerRequest{RegistrationBrokerBeginMaintenance{}};
+            return RegistrationBrokerRequest{RegistrationBrokerBeginMaintenance{readMaintenanceKind(source)}};
         case RegistrationBrokerOp::EndMaintenance:
             return RegistrationBrokerRequest{RegistrationBrokerEndMaintenance{readNum<uint64_t>(source)}};
         case RegistrationBrokerOp::GetStats:
@@ -626,6 +638,11 @@ RegistrationBrokerFrame makeRegistrationBrokerResponse(
     if (!responseMatchesOperation(operation, response))
         throw Error("registration broker response does not match operation");
     return makePayload(requestId, operation, [&](Sink & sink) {
+        if (auto error = std::get_if<RegistrationBrokerErrorResponse>(&response)) {
+            sink << uint64_t{1} << error->status << error->message;
+            return;
+        }
+        sink << uint64_t{0};
         std::visit(
             [&](const auto & value) {
                 using T = std::decay_t<decltype(value)>;
@@ -662,6 +679,8 @@ RegistrationBrokerFrame makeRegistrationBrokerResponse(
                          << value.totalDurabilityLatencyMicroseconds << value.maxDurabilityLatencyMicroseconds
                          << value.busyRetryCount << value.busyRetryDelayMilliseconds << value.barrierCount
                          << value.maintenanceCount << uint8_t(value.fatal);
+                } else if constexpr (std::is_same_v<T, RegistrationBrokerErrorResponse>) {
+                    unreachable();
                 }
             },
             response);
@@ -674,6 +693,17 @@ readRegistrationBrokerResponse(const StoreDirConfig & store, const RegistrationB
     if (frame.payload.size() > maxRegistrationBrokerFrameSize - 3 * sizeof(uint64_t))
         throw Error("registration broker frame is too large");
     StringSource source{frame.payload};
+    auto envelope = readNum<uint64_t>(source);
+    if (envelope == 1) {
+        RegistrationBrokerResponse response{RegistrationBrokerErrorResponse{
+            .status = readNum<uint64_t>(source),
+            .message = readBoundedString(source),
+        }};
+        requireExhausted(source);
+        return response;
+    }
+    if (envelope != 0)
+        throw Error("unknown registration broker response envelope %d", envelope);
     RegistrationBrokerResponse response = [&] {
         switch (frame.operation) {
         case RegistrationBrokerOp::Handshake:

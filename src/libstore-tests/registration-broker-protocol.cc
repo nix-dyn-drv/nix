@@ -57,6 +57,29 @@ protected:
     }
 };
 
+TEST_F(RegistrationBrokerProtocolTest, barrier_request_round_trips_target_sequence)
+{
+    EXPECT_EQ(roundTripRequest(13, RegistrationBrokerBarrier{27}).target, 27);
+}
+
+TEST_F(RegistrationBrokerProtocolTest, begin_maintenance_request_round_trips_kind)
+{
+    EXPECT_EQ(
+        roundTripRequest(14, RegistrationBrokerBeginMaintenance{MaintenanceKind::VerifyStore}).kind,
+        MaintenanceKind::VerifyStore);
+}
+
+TEST_F(RegistrationBrokerProtocolTest, response_envelope_round_trips_error_status_and_message)
+{
+    auto decoded = roundTripResponse(
+        19,
+        RegistrationBrokerOp::AddSignatures,
+        RegistrationBrokerErrorResponse{.status = 73, .message = "signature admission rejected"});
+
+    EXPECT_EQ(decoded.status, 73);
+    EXPECT_EQ(decoded.message, "signature admission rejected");
+}
+
 TEST_F(RegistrationBrokerProtocolTest, round_trips_every_request_type)
 {
     PreparedPathRegistrationGroup group{
