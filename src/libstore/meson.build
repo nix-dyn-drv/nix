@@ -325,6 +325,7 @@ sources = files(
   'references.cc',
   'register-library-versions.cc',
   'registration-broker-protocol.cc',
+  'registration-broker-state.cc',
   'registration-command.cc',
   'remote-fs-accessor.cc',
   'remote-store.cc',
