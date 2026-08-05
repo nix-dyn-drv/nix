@@ -926,6 +926,30 @@ TEST(RegistrationBrokerState, quiesce_and_fatal_failure_wake_all_waiters)
     EXPECT_THROW(failed.addSignatures(info.path, {}, source), Error);
 }
 
+TEST(RegistrationBrokerState, quiesce_and_drain_waits_for_durability_and_index_cleanup)
+{
+    FakeAdmissionSource source;
+    RegistrationBrokerLimits limits;
+    limits.flushDelay = std::chrono::hours{1};
+    RegistrationBrokerState state{1, limits};
+    auto info = pathInfo("drained-before-quiesce");
+    auto sequence = state.acceptPathRegistrationGroup({{info.path, info}}, source);
+
+    auto draining = std::async(std::launch::async, [&] { state.quiesceAndDrain(); });
+    ASSERT_TRUE(state.waitForFlushRequest());
+    auto batch = state.selectFlushBatch(false);
+    ASSERT_EQ(batch.through, sequence);
+    EXPECT_EQ(draining.wait_for(0s), std::future_status::timeout);
+
+    commitPathBatch(source, batch);
+    state.completeFlush(batch.through);
+    EXPECT_NO_THROW(draining.get());
+    EXPECT_EQ(state.getStats().lastFlushedSequence, sequence);
+    EXPECT_EQ(state.getStats().pendingCommands, 0);
+    EXPECT_TRUE(state.snapshotPendingPaths().paths.empty());
+    EXPECT_THROW(state.acceptPathRegistrationGroup({{info.path, info}}, source), Error);
+}
+
 TEST(RegistrationBrokerState, fatal_waiter_is_notified_by_failure)
 {
     RegistrationBrokerState state{1};

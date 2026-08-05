@@ -1142,6 +1142,25 @@ void RegistrationBrokerState::quiesce()
     }
 }
 
+void RegistrationBrokerState::quiesceAndDrain()
+{
+    std::unique_lock lock{impl->mutex};
+    if (!impl->quiescing)
+        impl->quiescing = true;
+    auto target = impl->lastAccepted;
+    impl->forcedThrough = std::max(impl->forcedThrough, target);
+    impl->requestFlush();
+    impl->changed.wait(lock, [&] {
+        return impl->fatalError
+               || (impl->activeReservations == 0 && impl->lastFlushed >= target && impl->queue.empty()
+                   && impl->selectedThrough == 0 && impl->paths.empty() && impl->referrers.empty()
+                   && impl->validDerivers.empty() && impl->derivationOutputs.empty() && impl->hashCandidates.empty()
+                   && impl->realisations.empty() && impl->signatureUnions.empty());
+    });
+    if (impl->fatalError)
+        impl->rethrowFatal();
+}
+
 uint64_t RegistrationBrokerState::beginMaintenance()
 {
     std::unique_lock lock{impl->mutex};

@@ -22,10 +22,16 @@ struct FrameSizeExceeded
 struct FrameSizeSink : Sink
 {
     uint64_t bytes = 0;
+    uint64_t maximum = maxRegistrationBrokerFrameSize;
+
+    explicit FrameSizeSink(uint64_t maximum = maxRegistrationBrokerFrameSize)
+        : maximum{maximum}
+    {
+    }
 
     void operator()(std::string_view data) override
     {
-        if (data.size() > maxRegistrationBrokerFrameSize - bytes)
+        if (bytes > maximum || data.size() > maximum - bytes)
             throw FrameSizeExceeded{};
         bytes += data.size();
     }
@@ -471,9 +477,17 @@ uint64_t measureRequestBody(RegistrationBrokerOp operation, WritePayload writePa
 template<typename F>
 RegistrationBrokerFrame makePayload(uint64_t requestId, RegistrationBrokerOp operation, F && write)
 {
+    constexpr auto maximumPayloadSize = maxRegistrationBrokerFrameSize - 3 * sizeof(uint64_t);
+    FrameSizeSink measured{maximumPayloadSize};
+    try {
+        write(measured);
+    } catch (FrameSizeExceeded &) {
+        throw Error("registration broker frame is too large");
+    }
     StringSink payload;
+    payload.s.reserve(measured.bytes);
     write(payload);
-    if (payload.s.size() > maxRegistrationBrokerFrameSize - 3 * sizeof(uint64_t))
+    if (payload.s.size() > maximumPayloadSize)
         throw Error("registration broker frame is too large");
     return {.requestId = requestId, .operation = operation, .payload = std::move(payload.s)};
 }
@@ -488,8 +502,11 @@ void requireExhausted(const StringSource & source)
 
 void RegistrationBrokerRequestIdValidator::accept(uint64_t requestId)
 {
-    if (!requestIds.insert(requestId).second)
-        throw Error("duplicate registration broker request ID %d", requestId);
+    if (requestId != nextRequestId)
+        throw Error("out-of-sequence registration broker request ID %d (expected %d)", requestId, nextRequestId);
+    if (nextRequestId == std::numeric_limits<uint64_t>::max())
+        throw Error("registration broker request ID space exhausted");
+    ++nextRequestId;
 }
 
 void writeRegistrationBrokerFrame(Sink & sink, const RegistrationBrokerFrame & frame)

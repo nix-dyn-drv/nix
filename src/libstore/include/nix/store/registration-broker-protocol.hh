@@ -3,7 +3,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <unordered_set>
 #include <variant>
 
 #include "nix/store/registration-command.hh"
@@ -276,7 +275,7 @@ using RegistrationBrokerResponse = std::variant<
 /** Connection-local validation; transport owners decide when to reset it. */
 class RegistrationBrokerRequestIdValidator
 {
-    std::unordered_set<uint64_t> requestIds;
+    uint64_t nextRequestId = 1;
 public:
     void accept(uint64_t requestId);
 };

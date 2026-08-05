@@ -2,6 +2,7 @@
 #include <unistd.h>
 
 #include <fcntl.h>
+#include <condition_variable>
 #include <semaphore>
 
 #include <gtest/gtest.h>
@@ -196,6 +197,40 @@ TEST_F(RegistrationBrokerIPCTest, maintenance_lease_drains_pending_work_and_resu
 
     auto after = pathInfo("after-maintenance");
     EXPECT_NO_THROW(client.acceptPathRegistrationGroup({{after.path, after}}));
+}
+
+TEST_F(RegistrationBrokerIPCTest, maintenance_lease_pins_its_owner_connection_while_other_pool_traffic_runs)
+{
+    auto ep = endpoint();
+    std::binary_semaphore statsEntered{0};
+    std::binary_semaphore allowStats{0};
+    RegistrationBrokerServer server{
+        ordinary->config,
+        ep,
+        {},
+        8,
+        {},
+        {},
+        RegistrationBrokerServerTestHooks{
+            .beforeDispatch = [&](RegistrationBrokerOp operation) {
+                if (operation == RegistrationBrokerOp::GetStats) {
+                    statsEntered.release();
+                    allowStats.acquire();
+                }
+            },
+        }};
+    RegistrationBrokerClient client{ordinary->config, ep, 2};
+    auto token = client.beginMaintenance(MaintenanceKind::GarbageCollect);
+
+    auto stats = std::async(std::launch::async, [&] { return client.getStats(); });
+    ASSERT_TRUE(statsEntered.try_acquire_for(std::chrono::seconds{5}));
+    auto ending = std::async(std::launch::async, [&] { client.endMaintenance(token); });
+    auto endStatus = ending.wait_for(std::chrono::seconds{5});
+
+    allowStats.release();
+    EXPECT_EQ(endStatus, std::future_status::ready);
+    EXPECT_NO_THROW(ending.get());
+    EXPECT_EQ(stats.get().epoch, ep.epoch);
 }
 
 TEST_F(RegistrationBrokerIPCTest, disconnecting_maintenance_owner_fails_epoch_and_closes_every_connection)
@@ -402,6 +437,54 @@ TEST_F(RegistrationBrokerIPCTest, failed_pre_request_connection_is_recreated_on_
     EXPECT_EQ(client.getStats().epoch, ep.epoch);
 }
 
+TEST_F(RegistrationBrokerIPCTest, completed_handlers_are_continuously_reaped_under_connection_churn)
+{
+    auto ep = endpoint();
+    std::mutex countsMutex;
+    std::condition_variable countsChanged;
+    size_t retainedHandlers = 0;
+    size_t maximumRetainedHandlers = 0;
+    RegistrationBrokerServer server{
+        ordinary->config,
+        ep,
+        {},
+        8,
+        {},
+        {},
+        RegistrationBrokerServerTestHooks{
+            .afterHandlerCountChanged = [&](size_t count) {
+                {
+                    std::lock_guard lock{countsMutex};
+                    retainedHandlers = count;
+                    maximumRetainedHandlers = std::max(maximumRetainedHandlers, count);
+                }
+                countsChanged.notify_all();
+            },
+        }};
+
+    for (size_t iteration = 0; iteration < 200; ++iteration) {
+        if (iteration % 3 == 0) {
+            auto handshake = RegistrationBrokerHandshake{
+                .version = registrationBrokerProtocolVersion,
+                .storeDir = ordinary->storeDir,
+                .stateDir = ordinary->config->stateDir.get().string(),
+                .cookie = ep.cookie + "-rejected",
+                .epoch = ep.epoch,
+            };
+            EXPECT_NE(rejectedHandshake(ep, std::move(handshake)).status, 0);
+        } else {
+            RegistrationBrokerClient client{ordinary->config, ep, 1};
+            EXPECT_EQ(client.getStats().epoch, ep.epoch);
+        }
+
+        std::unique_lock lock{countsMutex};
+        ASSERT_TRUE(countsChanged.wait_for(
+            lock, std::chrono::seconds{5}, [&] { return retainedHandlers == 0; }));
+    }
+
+    EXPECT_LE(maximumRetainedHandlers, 1);
+}
+
 TEST_F(RegistrationBrokerIPCTest, duplicate_request_id_closes_only_that_connection)
 {
     auto ep = endpoint();
@@ -458,6 +541,95 @@ TEST_F(RegistrationBrokerIPCTest, authenticated_quiesce_request_acknowledges_bef
             readRegistrationBrokerResponse(*ordinary->config, readRegistrationBrokerFrame(source))));
     RegistrationBrokerClient replacement{ordinary->config, ep};
     EXPECT_THROW(replacement.getStats(), Error);
+}
+
+TEST_F(RegistrationBrokerIPCTest, authenticated_quiesce_ack_waits_until_pending_work_is_durable)
+{
+    auto ep = endpoint();
+    RegistrationBrokerLimits limits;
+    limits.flushDelay = std::chrono::hours{1};
+    std::binary_semaphore selected{0};
+    std::binary_semaphore allowCommit{0};
+    RegistrationBrokerServer server{
+        ordinary->config,
+        ep,
+        limits,
+        8,
+        {},
+        RegistrationBrokerFlusherTestHooks{
+            .afterSelectionBeforeBegin = [&](const FlushBatch &) {
+                selected.release();
+                allowCommit.acquire();
+            },
+        }};
+    RegistrationBrokerClient producer{ordinary->config, ep};
+    auto info = pathInfo("quiesce-ack-durable");
+    producer.acceptPathRegistrationGroup({{info.path, info}});
+
+    auto socket = connect(ep.socketPath);
+    FdSink sink{socket.get()};
+    FdSource source{socket.get()};
+    writeRegistrationBrokerFrame(
+        sink,
+        makeRegistrationBrokerRequest(
+            *ordinary->config,
+            1,
+            RegistrationBrokerHandshake{
+                .version = registrationBrokerProtocolVersion,
+                .storeDir = ordinary->storeDir,
+                .stateDir = ordinary->config->stateDir.get().string(),
+                .cookie = ep.cookie,
+                .epoch = ep.epoch,
+            }));
+    sink.flush();
+    (void) readRegistrationBrokerFrame(source);
+
+    writeRegistrationBrokerFrame(
+        sink, makeRegistrationBrokerRequest(*ordinary->config, 2, RegistrationBrokerQuiesce{}));
+    sink.flush();
+    auto response = std::async(std::launch::async, [&] {
+        return readRegistrationBrokerResponse(*ordinary->config, readRegistrationBrokerFrame(source));
+    });
+
+    ASSERT_TRUE(selected.try_acquire_for(std::chrono::seconds{5}));
+    EXPECT_EQ(response.wait_for(std::chrono::milliseconds{100}), std::future_status::timeout);
+    allowCommit.release();
+    EXPECT_TRUE(std::holds_alternative<RegistrationBrokerEmpty>(response.get()));
+    EXPECT_TRUE(ordinary->isValidPath(info.path));
+}
+
+TEST_F(RegistrationBrokerIPCTest, normal_destruction_drains_pending_work_before_stopping_flusher)
+{
+    auto ep = endpoint();
+    RegistrationBrokerLimits limits;
+    limits.flushDelay = std::chrono::hours{1};
+    std::binary_semaphore beforeSelection{0};
+    std::binary_semaphore allowSelection{0};
+    std::binary_semaphore stopRequested{0};
+    auto server = std::make_unique<RegistrationBrokerServer>(
+        ordinary->config,
+        ep,
+        limits,
+        8,
+        RegistrationBrokerFlusherConfig{},
+        RegistrationBrokerFlusherTestHooks{
+            .afterAdmissionBeforeSelection = [&] {
+                beforeSelection.release();
+                allowSelection.acquire();
+            },
+            .afterStopRequested = [&] { stopRequested.release(); },
+        });
+    RegistrationBrokerClient client{ordinary->config, ep};
+    auto info = pathInfo("destructor-durable");
+    client.acceptPathRegistrationGroup({{info.path, info}});
+
+    auto destroying = std::async(std::launch::async, [&] { server.reset(); });
+    ASSERT_TRUE(beforeSelection.try_acquire_for(std::chrono::seconds{5}));
+    EXPECT_FALSE(stopRequested.try_acquire_for(std::chrono::milliseconds{100}));
+    allowSelection.release();
+    EXPECT_NO_THROW(destroying.get());
+    EXPECT_TRUE(stopRequested.try_acquire_for(std::chrono::seconds{5}));
+    EXPECT_TRUE(ordinary->isValidPath(info.path));
 }
 
 } // namespace

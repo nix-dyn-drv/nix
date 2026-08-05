@@ -18,6 +18,7 @@ struct RegistrationBrokerServerTestHooks
     std::function<void(RegistrationBrokerOp)> beforeDispatch;
     std::function<bool(RegistrationBrokerOp)> disconnectBeforeDispatch;
     std::function<void()> afterFatal;
+    std::function<void(size_t)> afterHandlerCountChanged;
 };
 
 class RegistrationBrokerServer

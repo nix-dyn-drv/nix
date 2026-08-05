@@ -102,6 +102,7 @@ public:
     bool waitForFatal(std::stop_token stopToken = {});
     void barrier(BrokerSequence through);
     void quiesce();
+    void quiesceAndDrain();
 
     uint64_t beginMaintenance();
     void endMaintenance(uint64_t token);

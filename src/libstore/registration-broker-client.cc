@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cerrno>
 #include <limits>
+#include <map>
+#include <mutex>
 
 #include <sys/socket.h>
 
@@ -114,6 +116,9 @@ struct RegistrationBrokerClient::Impl
     ref<const LocalStoreConfig> config;
     RegistrationBrokerEndpoint endpoint;
     Pool<Connection> connections;
+    using ConnectionHandle = Pool<Connection>::Handle;
+    std::mutex maintenanceMutex;
+    std::map<MaintenanceToken, std::unique_ptr<ConnectionHandle>> maintenanceConnections;
 
     Impl(ref<const LocalStoreConfig> config, RegistrationBrokerEndpoint endpoint, size_t maxConnections)
         : config{std::move(config)}
@@ -127,9 +132,16 @@ struct RegistrationBrokerClient::Impl
             throw Error("registration broker client connection count must be non-zero");
     }
 
-    RegistrationBrokerResponse call(const RegistrationBrokerRequest & request)
+    ~Impl()
     {
-        auto connection = connections.get();
+        std::lock_guard lock{maintenanceMutex};
+        for (auto & [_, connection] : maintenanceConnections)
+            connection->markBad();
+        maintenanceConnections.clear();
+    }
+
+    RegistrationBrokerResponse callOn(ConnectionHandle & connection, const RegistrationBrokerRequest & request)
+    {
         if (connection->nextRequestId == std::numeric_limits<uint64_t>::max()) {
             connection.markBad();
             throw Error("registration broker request ID space exhausted");
@@ -147,6 +159,12 @@ struct RegistrationBrokerClient::Impl
             connection.markBad();
             throw;
         }
+    }
+
+    RegistrationBrokerResponse call(const RegistrationBrokerRequest & request)
+    {
+        auto connection = connections.get();
+        return callOn(connection, request);
     }
 };
 
@@ -248,12 +266,32 @@ void RegistrationBrokerClient::barrier(BrokerSequence through)
 
 MaintenanceToken RegistrationBrokerClient::beginMaintenance(MaintenanceKind kind)
 {
-    return takeResponse<RegistrationBrokerMaintenanceLease>(impl->call(RegistrationBrokerBeginMaintenance{kind})).token;
+    auto connection = std::make_unique<Impl::ConnectionHandle>(impl->connections.get());
+    auto token =
+        takeResponse<RegistrationBrokerMaintenanceLease>(
+            impl->callOn(*connection, RegistrationBrokerBeginMaintenance{kind}))
+            .token;
+    try {
+        std::lock_guard lock{impl->maintenanceMutex};
+        if (!impl->maintenanceConnections.emplace(token, std::move(connection)).second)
+            throw Error("registration broker returned a duplicate maintenance token");
+    } catch (...) {
+        if (connection)
+            connection->markBad();
+        throw;
+    }
+    return token;
 }
 
 void RegistrationBrokerClient::endMaintenance(MaintenanceToken token)
 {
-    takeResponse<RegistrationBrokerEmpty>(impl->call(RegistrationBrokerEndMaintenance{token}));
+    std::lock_guard lock{impl->maintenanceMutex};
+    auto connection = impl->maintenanceConnections.find(token);
+    if (connection == impl->maintenanceConnections.end())
+        throw Error("registration broker client does not own the maintenance token");
+    takeResponse<RegistrationBrokerEmpty>(
+        impl->callOn(*connection->second, RegistrationBrokerEndMaintenance{token}));
+    impl->maintenanceConnections.erase(connection);
 }
 
 RegistrationBrokerStats RegistrationBrokerClient::getStats()

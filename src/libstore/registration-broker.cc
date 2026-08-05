@@ -1,7 +1,9 @@
 #include "nix/store/registration-broker.hh"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -101,7 +103,9 @@ struct RegistrationBrokerServer::Impl
 {
     struct Handler
     {
-        std::atomic<Descriptor> socket{INVALID_DESCRIPTOR};
+        std::mutex socketMutex;
+        Descriptor socket = INVALID_DESCRIPTOR;
+        bool finished = false;
         std::jthread thread;
     };
 
@@ -119,8 +123,10 @@ struct RegistrationBrokerServer::Impl
     std::atomic<bool> fatalNotified{false};
     std::mutex listenerMutex;
     std::mutex handlersMutex;
+    std::condition_variable handlersChanged;
     std::vector<std::unique_ptr<Handler>> handlers;
     std::jthread fatalThread;
+    std::jthread reaperThread;
     std::jthread acceptThread;
 
     Impl(
@@ -157,25 +163,31 @@ struct RegistrationBrokerServer::Impl
             if (state.waitForFatal(stopToken))
                 closeForFatal();
         }};
+        reaperThread = std::jthread{[this](std::stop_token stopToken) { reapHandlers(stopToken); }};
         acceptThread = std::jthread{[this](std::stop_token) { acceptConnections(); }};
     }
 
     ~Impl()
     {
+        try {
+            state.quiesceAndDrain();
+        } catch (...) {
+        }
         fatalThread.request_stop();
         if (fatalThread.joinable())
             fatalThread.join();
-        state.quiesce();
         closeTransports();
         if (acceptThread.joinable())
             acceptThread.join();
 
-        std::vector<std::unique_ptr<Handler>> joining;
         {
-            std::lock_guard lock{handlersMutex};
-            joining = std::move(handlers);
+            std::unique_lock lock{handlersMutex};
+            handlersChanged.wait(lock, [&] { return handlers.empty(); });
         }
-        joining.clear();
+        reaperThread.request_stop();
+        handlersChanged.notify_all();
+        if (reaperThread.joinable())
+            reaperThread.join();
         try {
             tryUnlink(endpoint.socketPath);
         } catch (...) {
@@ -199,9 +211,11 @@ struct RegistrationBrokerServer::Impl
     {
         stopAccepting();
         std::lock_guard lock{handlersMutex};
-        for (auto & handler : handlers)
-            if (auto socket = handler->socket.load(); socket != INVALID_DESCRIPTOR)
+        for (auto & handler : handlers) {
+            std::lock_guard socketLock{handler->socketMutex};
+            if (auto socket = handler->socket; socket != INVALID_DESCRIPTOR)
                 ::shutdown(socket, SHUT_RDWR);
+        }
     }
 
     void failEpoch(std::string message) noexcept
@@ -229,7 +243,11 @@ struct RegistrationBrokerServer::Impl
         while (!stopping.load()) {
             int remote;
             do {
+#ifdef SOCK_CLOEXEC
+                remote = ::accept4(listenerDescriptor.load(), nullptr, nullptr, SOCK_CLOEXEC);
+#else
                 remote = ::accept(listenerDescriptor.load(), nullptr, nullptr);
+#endif
             } while (remote == -1 && errno == EINTR);
             if (remote == -1) {
                 if (stopping.load() || errno == EBADF || errno == EINVAL)
@@ -246,25 +264,92 @@ struct RegistrationBrokerServer::Impl
             AutoCloseFD socket{remote};
             Handler * registeredHandler = nullptr;
             try {
+#ifndef SOCK_CLOEXEC
                 unix::closeOnExec(remote);
+#endif
                 if (serverTestHooks.afterConnectionAccepted)
                     serverTestHooks.afterConnectionAccepted(remote);
                 auto handler = std::make_unique<Handler>();
                 auto * handlerPtr = handler.get();
-                handlerPtr->socket.store(remote);
+                handlerPtr->socket = remote;
                 {
                     std::lock_guard lock{handlersMutex};
                     handlers.push_back(std::move(handler));
                 }
+                notifyHandlerCountChanged();
                 registeredHandler = handlerPtr;
                 handlerPtr->thread = std::jthread{[this, handlerPtr, socket = std::move(socket)]() mutable {
                     serveConnection(socket.get());
-                    handlerPtr->socket.store(INVALID_DESCRIPTOR);
+                    {
+                        std::lock_guard lock{handlerPtr->socketMutex};
+                        try {
+                            socket.close();
+                        } catch (...) {
+                        }
+                        handlerPtr->socket = INVALID_DESCRIPTOR;
+                    }
+                    {
+                        std::lock_guard lock{handlersMutex};
+                        handlerPtr->finished = true;
+                    }
+                    handlersChanged.notify_all();
                 }};
             } catch (...) {
-                if (registeredHandler)
-                    registeredHandler->socket.store(INVALID_DESCRIPTOR);
+                if (registeredHandler) {
+                    {
+                        std::lock_guard lock{registeredHandler->socketMutex};
+                        registeredHandler->socket = INVALID_DESCRIPTOR;
+                    }
+                    {
+                        std::lock_guard lock{handlersMutex};
+                        registeredHandler->finished = true;
+                    }
+                    handlersChanged.notify_all();
+                }
             }
+        }
+    }
+
+    void notifyHandlerCountChanged() noexcept
+    {
+        if (!serverTestHooks.afterHandlerCountChanged)
+            return;
+        size_t count;
+        {
+            std::lock_guard lock{handlersMutex};
+            count = handlers.size();
+        }
+        try {
+            serverTestHooks.afterHandlerCountChanged(count);
+        } catch (...) {
+        }
+    }
+
+    void reapHandlers(std::stop_token stopToken) noexcept
+    {
+        while (true) {
+            std::vector<std::unique_ptr<Handler>> joining;
+            {
+                std::unique_lock lock{handlersMutex};
+                handlersChanged.wait(lock, [&] {
+                    return stopToken.stop_requested()
+                           || std::any_of(handlers.begin(), handlers.end(), [](const auto & handler) {
+                                  return handler->finished;
+                              });
+                });
+                for (auto i = handlers.begin(); i != handlers.end();) {
+                    if ((*i)->finished) {
+                        joining.push_back(std::move(*i));
+                        i = handlers.erase(i);
+                    } else
+                        ++i;
+                }
+                if (stopToken.stop_requested() && handlers.empty())
+                    return;
+            }
+            notifyHandlerCountChanged();
+            joining.clear();
+            handlersChanged.notify_all();
         }
     }
 
@@ -416,7 +501,7 @@ struct RegistrationBrokerServer::Impl
                 } else if constexpr (std::is_same_v<T, RegistrationBrokerGetStats>) {
                     return state.getStats();
                 } else if constexpr (std::is_same_v<T, RegistrationBrokerQuiesce>) {
-                    state.quiesce();
+                    state.quiesceAndDrain();
                     return RegistrationBrokerEmpty{};
                 } else {
                     throw Error("registration broker operation is not implemented");
@@ -449,7 +534,7 @@ RegistrationBrokerServer::~RegistrationBrokerServer() = default;
 
 void RegistrationBrokerServer::quiesce()
 {
-    impl->state.quiesce();
+    impl->state.quiesceAndDrain();
     impl->closeTransports();
 }
 

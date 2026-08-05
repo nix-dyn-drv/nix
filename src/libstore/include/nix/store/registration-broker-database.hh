@@ -55,6 +55,7 @@ struct RegistrationBrokerFlusherTestHooks
     std::function<void(const FlushBatch &)> afterCommitBeforeEviction;
     std::function<RegistrationBrokerInjectedCommitFailure(uint64_t attempt)> injectCommitFailure;
     std::function<void(std::chrono::milliseconds)> beforeRetryDelay;
+    std::function<void()> afterStopRequested;
 };
 
 class RegistrationBrokerFlusher

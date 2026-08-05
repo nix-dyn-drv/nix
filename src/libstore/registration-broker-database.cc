@@ -68,6 +68,8 @@ RegistrationBrokerFlusher::RegistrationBrokerFlusher(
 RegistrationBrokerFlusher::~RegistrationBrokerFlusher()
 {
     writerThread.request_stop();
+    if (testHooks.afterStopRequested)
+        testHooks.afterStopRequested();
     state.notifyFlushWaiters();
     retryChanged.notify_all();
     if (writerThread.joinable())
