@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <array>
+#include <limits>
+
 #include "nix/store/registration-broker-protocol.hh"
 #include "nix/store/tests/protocol.hh"
 
@@ -20,6 +23,11 @@ Signature signature(std::string keyName)
 ValidPathInfo pathInfo(std::string_view name)
 {
     return ValidPathInfo{path(name), UnkeyedValidPathInfo{"/nix/store", Hash::dummy}};
+}
+
+void expectCollectionBound(Error & error)
+{
+    EXPECT_THAT(error.what(), ::testing::HasSubstr("collection is too large"));
 }
 
 class RegistrationBrokerProtocolTest : public LibStoreTest
@@ -79,10 +87,21 @@ TEST_F(RegistrationBrokerProtocolTest, round_trips_every_request_type)
             .cookie = "cookie",
             .epoch = 7,
         }));
-    EXPECT_EQ(roundTripRequest(2, RegistrationBrokerAcceptPathRegistrationGroup{group}).group.paths.size(), 1);
-    EXPECT_EQ(roundTripRequest(3, RegistrationBrokerAcceptRealisationBatch{batch}).batch.realisations.size(), 1);
-    EXPECT_EQ(
-        roundTripRequest(4, RegistrationBrokerAddSignatures{signatures}).command.signatures, signatures.signatures);
+    auto decodedGroup = roundTripRequest(2, RegistrationBrokerAcceptPathRegistrationGroup{group}).group;
+    ASSERT_EQ(decodedGroup.paths.size(), 1);
+    EXPECT_EQ(decodedGroup.paths[0].info, group.paths[0].info);
+    EXPECT_EQ(decodedGroup.paths[0].disposition, group.paths[0].disposition);
+    EXPECT_EQ(decodedGroup.estimatedBytes, group.estimatedBytes);
+
+    auto decodedBatch = roundTripRequest(3, RegistrationBrokerAcceptRealisationBatch{batch}).batch;
+    EXPECT_EQ(decodedBatch.realisations, batch.realisations);
+    EXPECT_EQ(decodedBatch.pathPrerequisites, batch.pathPrerequisites);
+    EXPECT_EQ(decodedBatch.estimatedBytes, batch.estimatedBytes);
+
+    auto decodedSignatures = roundTripRequest(4, RegistrationBrokerAddSignatures{signatures}).command;
+    EXPECT_EQ(decodedSignatures.path, signatures.path);
+    EXPECT_EQ(decodedSignatures.signatures, signatures.signatures);
+    EXPECT_EQ(decodedSignatures.estimatedBytes, signatures.estimatedBytes);
     EXPECT_EQ(roundTripRequest(5, RegistrationBrokerQueryPendingPathInfo{path("path")}).path, path("path"));
     EXPECT_EQ(roundTripRequest(6, RegistrationBrokerQueryPendingValidity{path("path")}).path, path("path"));
     EXPECT_EQ(
@@ -121,39 +140,31 @@ TEST_F(RegistrationBrokerProtocolTest, round_trips_every_response_type)
         pathInfo("path"));
     EXPECT_EQ(
         roundTripResponse(6, RegistrationBrokerOp::QueryPendingValidity, RegistrationBrokerValidity{true}).valid, true);
-    EXPECT_EQ(
-        roundTripResponse(7, RegistrationBrokerOp::SnapshotPendingPaths, RegistrationBrokerPaths{{path("path")}, 7, 4})
-            .paths,
-        (StorePathSet{path("path")}));
-    EXPECT_EQ(
-        roundTripResponse(
-            8, RegistrationBrokerOp::SnapshotPendingReferrers, RegistrationBrokerPaths{{path("referrer")}, 7, 4})
-            .paths,
-        (StorePathSet{path("referrer")}));
-    EXPECT_EQ(
-        roundTripResponse(
-            9, RegistrationBrokerOp::QueryPendingValidDerivers, RegistrationBrokerPaths{{path("drv.drv")}, 7, 4})
-            .paths,
-        (StorePathSet{path("drv.drv")}));
-    EXPECT_EQ(
-        roundTripResponse(
-            10,
-            RegistrationBrokerOp::QueryPendingDerivationOutputs,
-            RegistrationBrokerDerivationOutputs{{{"out", path("output")}}, 7, 4})
-            .outputs,
-        (PreparedDerivationOutputs{{"out", path("output")}}));
+    for (const auto operation : {
+             RegistrationBrokerOp::SnapshotPendingPaths,
+             RegistrationBrokerOp::SnapshotPendingReferrers,
+             RegistrationBrokerOp::QueryPendingValidDerivers,
+         }) {
+        auto expected = RegistrationBrokerPaths{{path("path"), path("other")}, 7, 4};
+        auto decoded = roundTripResponse(7, operation, expected);
+        EXPECT_EQ(decoded.paths, expected.paths);
+        EXPECT_EQ(decoded.epoch, expected.epoch);
+        EXPECT_EQ(decoded.snapshotSequence, expected.snapshotSequence);
+    }
+    auto expectedOutputs = RegistrationBrokerDerivationOutputs{{{"out", path("output")}}, 7, 4};
+    auto decodedOutputs = roundTripResponse(10, RegistrationBrokerOp::QueryPendingDerivationOutputs, expectedOutputs);
+    EXPECT_EQ(decodedOutputs.outputs, expectedOutputs.outputs);
+    EXPECT_EQ(decodedOutputs.epoch, expectedOutputs.epoch);
+    EXPECT_EQ(decodedOutputs.snapshotSequence, expectedOutputs.snapshotSequence);
     EXPECT_EQ(
         *roundTripResponse(11, RegistrationBrokerOp::QueryPendingHashPart, RegistrationBrokerStorePath{path("path")})
              .path,
         path("path"));
+    auto expectedRealisation = RegistrationBrokerRealisation{std::optional<Realisation>{
+        Realisation{UnkeyedRealisation{.outPath = path("output")}, {path("drv.drv"), "out"}}}};
     EXPECT_EQ(
-        roundTripResponse(
-            12,
-            RegistrationBrokerOp::QueryPendingRealisation,
-            RegistrationBrokerRealisation{std::optional<Realisation>{
-                Realisation{UnkeyedRealisation{.outPath = path("output")}, {path("drv.drv"), "out"}}}})
-            .realisation->outPath,
-        path("output"));
+        *roundTripResponse(12, RegistrationBrokerOp::QueryPendingRealisation, expectedRealisation).realisation,
+        *expectedRealisation.realisation);
     EXPECT_EQ(roundTripResponse(13, RegistrationBrokerOp::Barrier, RegistrationBrokerAccepted{13}).sequence, 13);
     EXPECT_EQ(
         roundTripResponse(14, RegistrationBrokerOp::BeginMaintenance, RegistrationBrokerMaintenanceLease{14}).token,
@@ -161,18 +172,19 @@ TEST_F(RegistrationBrokerProtocolTest, round_trips_every_response_type)
     EXPECT_EQ(
         roundTripResponse(15, RegistrationBrokerOp::EndMaintenance, RegistrationBrokerEmpty{}),
         (RegistrationBrokerEmpty{}));
-    EXPECT_EQ(
-        roundTripResponse(
-            16,
-            RegistrationBrokerOp::GetStats,
-            RegistrationBrokerStats{
-                .epoch = 7,
-                .lastAcceptedSequence = 6,
-                .lastFlushedSequence = 5,
-                .pendingCommands = 4,
-                .pendingBytes = 3})
-            .pendingBytes,
-        3);
+    auto expectedStats = RegistrationBrokerStats{
+        .epoch = 7,
+        .lastAcceptedSequence = 6,
+        .lastFlushedSequence = 5,
+        .pendingCommands = 4,
+        .pendingBytes = 3,
+    };
+    auto decodedStats = roundTripResponse(16, RegistrationBrokerOp::GetStats, expectedStats);
+    EXPECT_EQ(decodedStats.epoch, expectedStats.epoch);
+    EXPECT_EQ(decodedStats.lastAcceptedSequence, expectedStats.lastAcceptedSequence);
+    EXPECT_EQ(decodedStats.lastFlushedSequence, expectedStats.lastFlushedSequence);
+    EXPECT_EQ(decodedStats.pendingCommands, expectedStats.pendingCommands);
+    EXPECT_EQ(decodedStats.pendingBytes, expectedStats.pendingBytes);
     EXPECT_EQ(
         roundTripResponse(17, RegistrationBrokerOp::Quiesce, RegistrationBrokerEmpty{}), (RegistrationBrokerEmpty{}));
 }
@@ -249,6 +261,113 @@ TEST_F(RegistrationBrokerProtocolTest, rejects_oversized_collection_lengths_befo
              .operation = RegistrationBrokerOp::AcceptRealisationBatch,
              .payload = std::move(oversizedMap.s)}),
         Error);
+}
+
+TEST_F(RegistrationBrokerProtocolTest, rejects_unbounded_nested_store_path_string)
+{
+    StringSink payload;
+    payload << std::numeric_limits<uint64_t>::max();
+
+    EXPECT_THROW(
+        readRegistrationBrokerRequest(
+            store,
+            {.requestId = 1, .operation = RegistrationBrokerOp::QueryPendingValidity, .payload = std::move(payload.s)}),
+        Error);
+}
+
+TEST_F(RegistrationBrokerProtocolTest, rejects_unbounded_nested_path_info_collection)
+{
+    StringSink payload;
+    payload << uint64_t{1};
+    payload << store.printStorePath(path("path"));
+    payload << std::string{};
+    payload << Hash::dummy.to_string(HashFormat::Base16, false);
+    payload << std::numeric_limits<uint64_t>::max();
+
+    try {
+        (void) readRegistrationBrokerRequest(
+            store,
+            {.requestId = 1,
+             .operation = RegistrationBrokerOp::AcceptPathRegistrationGroup,
+             .payload = std::move(payload.s)});
+        FAIL() << "expected malformed nested collection to be rejected";
+    } catch (Error & error) {
+        expectCollectionBound(error);
+    }
+}
+
+TEST_F(RegistrationBrokerProtocolTest, rejects_response_types_that_do_not_match_the_operation)
+{
+    std::array<RegistrationBrokerResponse, 11> responses{
+        RegistrationBrokerHandshakeResponse{},
+        RegistrationBrokerAccepted{},
+        RegistrationBrokerPathInfo{},
+        RegistrationBrokerValidity{},
+        RegistrationBrokerPaths{},
+        RegistrationBrokerDerivationOutputs{},
+        RegistrationBrokerStorePath{},
+        RegistrationBrokerRealisation{},
+        RegistrationBrokerMaintenanceLease{},
+        RegistrationBrokerStats{},
+        RegistrationBrokerEmpty{},
+    };
+    constexpr std::array expectedResponseIndexes{
+        size_t{0},  // Handshake
+        size_t{1},  // AcceptPathRegistrationGroup
+        size_t{1},  // AcceptRealisationBatch
+        size_t{1},  // AddSignatures
+        size_t{2},  // QueryPendingPathInfo
+        size_t{3},  // QueryPendingValidity
+        size_t{4},  // SnapshotPendingPaths
+        size_t{4},  // SnapshotPendingReferrers
+        size_t{4},  // QueryPendingValidDerivers
+        size_t{5},  // QueryPendingDerivationOutputs
+        size_t{6},  // QueryPendingHashPart
+        size_t{7},  // QueryPendingRealisation
+        size_t{1},  // Barrier
+        size_t{8},  // BeginMaintenance
+        size_t{10}, // EndMaintenance
+        size_t{9},  // GetStats
+        size_t{10}, // Quiesce
+    };
+
+    for (uint64_t operation = 1; operation <= 17; ++operation) {
+        auto op = static_cast<RegistrationBrokerOp>(operation);
+        for (size_t responseIndex = 0; responseIndex < responses.size(); ++responseIndex) {
+            if (responseIndex == expectedResponseIndexes[operation - 1]) {
+                EXPECT_NO_THROW(makeRegistrationBrokerResponse(store, 1, op, responses[responseIndex]));
+            } else {
+                EXPECT_THROW(makeRegistrationBrokerResponse(store, 1, op, responses[responseIndex]), Error)
+                    << "operation " << operation << ", response " << responseIndex;
+            }
+        }
+    }
+}
+
+TEST_F(RegistrationBrokerProtocolTest, frames_use_literal_version_one_operation_numbers)
+{
+    for (uint64_t operation = 1; operation <= 17; ++operation) {
+        StringSink encoded;
+        writeRegistrationBrokerFrame(
+            encoded, {.requestId = 42, .operation = static_cast<RegistrationBrokerOp>(operation), .payload = "x"});
+
+        StringSink expected;
+        expected << uint64_t{25} << uint64_t{1} << uint64_t{42} << operation;
+        expected("x");
+        EXPECT_EQ(encoded.s, expected.s) << "operation " << operation;
+    }
+}
+
+TEST_F(RegistrationBrokerProtocolTest, rejects_truncated_typed_payload_and_trailing_response_payload)
+{
+    auto truncatedRequest = makeRegistrationBrokerRequest(store, 1, RegistrationBrokerQueryPendingHashPart{"abc"});
+    truncatedRequest.payload.pop_back();
+    EXPECT_THROW(readRegistrationBrokerRequest(store, truncatedRequest), Error);
+
+    auto trailingResponse =
+        makeRegistrationBrokerResponse(store, 2, RegistrationBrokerOp::GetStats, RegistrationBrokerStats{});
+    trailingResponse.payload.push_back('x');
+    EXPECT_THROW(readRegistrationBrokerResponse(store, trailingResponse), Error);
 }
 
 } // namespace

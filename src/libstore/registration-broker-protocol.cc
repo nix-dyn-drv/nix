@@ -30,17 +30,36 @@ RegistrationBrokerOp readOperation(Source & source)
     return static_cast<RegistrationBrokerOp>(operation);
 }
 
-uint64_t readCount(Source & source)
+size_t remaining(const StringSource & source)
+{
+    return source.s.size() - source.pos;
+}
+
+size_t readBoundedLength(StringSource & source, uint64_t maximum, const char * description)
+{
+    auto length = readNum<uint64_t>(source);
+    auto padding = (8 - length % 8) % 8;
+    if (length > maximum || length > std::numeric_limits<size_t>::max() || length > remaining(source)
+        || padding > remaining(source) - length)
+        throw Error("registration broker %s is too large or truncated", description);
+    return static_cast<size_t>(length);
+}
+
+uint64_t readCount(StringSource & source)
 {
     auto count = readNum<uint64_t>(source);
-    if (count > maxCollectionSize || count > std::numeric_limits<size_t>::max())
+    if (count > maxCollectionSize || count > std::numeric_limits<size_t>::max() || count > remaining(source))
         throw Error("registration broker collection is too large");
     return count;
 }
 
-std::string readBoundedString(Source & source)
+std::string readBoundedString(StringSource & source)
 {
-    return readString(source, maxRegistrationBrokerFrameSize);
+    auto length = readBoundedLength(source, maxRegistrationBrokerFrameSize, "string");
+    std::string result(length, '\0');
+    source(result.data(), result.size());
+    readPadding(length, source);
+    return result;
 }
 
 template<typename T>
@@ -53,14 +72,9 @@ void writeVector(const StoreDirConfig & store, Sink & sink, const std::vector<T>
         WorkerProto::write(store, {.to = sink, .version = workerVersion}, value);
 }
 
-template<typename T>
-std::vector<T> readVector(const StoreDirConfig & store, Source & source)
+StorePath readPath(const StoreDirConfig & store, StringSource & source)
 {
-    std::vector<T> values;
-    auto count = readCount(source);
-    for (uint64_t i = 0; i < count; ++i)
-        values.push_back(WorkerProto::Serialise<T>::read(store, {.from = source, .version = workerVersion}));
-    return values;
+    return store.parseStorePath(readBoundedString(source));
 }
 
 template<typename T>
@@ -73,14 +87,9 @@ void writeSet(const StoreDirConfig & store, Sink & sink, const std::set<T> & val
         WorkerProto::write(store, {.to = sink, .version = workerVersion}, value);
 }
 
-template<typename T>
-std::set<T> readSet(const StoreDirConfig & store, Source & source)
+Signature readSignature(StringSource & source)
 {
-    std::set<T> values;
-    auto count = readCount(source);
-    for (uint64_t i = 0; i < count; ++i)
-        values.insert(WorkerProto::Serialise<T>::read(store, {.from = source, .version = workerVersion}));
-    return values;
+    return Signature::parse(readBoundedString(source));
 }
 
 template<typename K, typename V>
@@ -95,27 +104,88 @@ void writeMap(const StoreDirConfig & store, Sink & sink, const std::map<K, V> & 
     }
 }
 
-template<typename K, typename V>
-std::map<K, V> readMap(const StoreDirConfig & store, Source & source)
+StorePathSet readPathSet(const StoreDirConfig & store, StringSource & source)
 {
-    std::map<K, V> values;
+    StorePathSet paths;
     auto count = readCount(source);
     for (uint64_t i = 0; i < count; ++i) {
-        auto key = WorkerProto::Serialise<K>::read(store, {.from = source, .version = workerVersion});
-        auto value = WorkerProto::Serialise<V>::read(store, {.from = source, .version = workerVersion});
-        values.insert_or_assign(std::move(key), std::move(value));
+        paths.insert(readPath(store, source));
     }
-    return values;
+    return paths;
+}
+
+std::set<Signature> readSignatureSet(StringSource & source)
+{
+    std::set<Signature> signatures;
+    auto count = readCount(source);
+    for (uint64_t i = 0; i < count; ++i) {
+        signatures.insert(readSignature(source));
+    }
+    return signatures;
+}
+
+DrvOutput readDrvOutput(const StoreDirConfig & store, StringSource & source)
+{
+    return {.drvPath = readPath(store, source), .outputName = readBoundedString(source)};
+}
+
+UnkeyedRealisation readUnkeyedRealisation(const StoreDirConfig & store, StringSource & source)
+{
+    return {.outPath = readPath(store, source), .signatures = readSignatureSet(source)};
+}
+
+Realisation readRealisation(const StoreDirConfig & store, StringSource & source)
+{
+    auto id = readDrvOutput(store, source);
+    auto unkeyed = readUnkeyedRealisation(store, source);
+    return {std::move(unkeyed), std::move(id)};
+}
+
+ValidPathInfo readValidPathInfo(const StoreDirConfig & store, StringSource & source)
+{
+    auto path = readPath(store, source);
+    auto deriver = readBoundedString(source);
+    auto narHash = Hash::parseAny(readBoundedString(source), HashAlgorithm::SHA256);
+    UnkeyedValidPathInfo info(store, narHash);
+    if (!deriver.empty())
+        info.deriver = store.parseStorePath(deriver);
+    info.references = readPathSet(store, source);
+    info.registrationTime = readNum<time_t>(source);
+    info.narSize = readNum<uint64_t>(source);
+    auto ultimate = readNum<uint8_t>(source);
+    if (ultimate > 1)
+        throw Error("invalid registration broker boolean value");
+    info.ultimate = ultimate;
+    info.sigs = readSignatureSet(source);
+    info.ca = ContentAddress::parseOpt(readBoundedString(source));
+    return {std::move(path), std::move(info)};
+}
+
+std::vector<Realisation> readRealisations(const StoreDirConfig & store, StringSource & source)
+{
+    std::vector<Realisation> realisations;
+    auto count = readCount(source);
+    for (uint64_t i = 0; i < count; ++i) {
+        realisations.push_back(readRealisation(store, source));
+    }
+    return realisations;
+}
+
+PreparedDerivationOutputs readDerivationOutputs(const StoreDirConfig & store, StringSource & source)
+{
+    PreparedDerivationOutputs outputs;
+    auto count = readCount(source);
+    for (uint64_t i = 0; i < count; ++i) {
+        auto outputName = readBoundedString(source);
+        auto path = readPath(store, source);
+        outputs.insert_or_assign(std::move(outputName), std::move(path));
+    }
+    return outputs;
 }
 
 void writePath(const StoreDirConfig & store, Sink & sink, const StorePath & path)
 {
     WorkerProto::write(store, {.to = sink, .version = workerVersion}, path);
-}
-
-StorePath readPath(const StoreDirConfig & store, Source & source)
-{
-    return WorkerProto::Serialise<StorePath>::read(store, {.from = source, .version = workerVersion});
 }
 
 void writeOptionalPath(const StoreDirConfig & store, Sink & sink, const std::optional<StorePath> & path)
@@ -125,7 +195,7 @@ void writeOptionalPath(const StoreDirConfig & store, Sink & sink, const std::opt
         writePath(store, sink, *path);
 }
 
-std::optional<StorePath> readOptionalPath(const StoreDirConfig & store, Source & source)
+std::optional<StorePath> readOptionalPath(const StoreDirConfig & store, StringSource & source)
 {
     switch (readNum<uint8_t>(source)) {
     case 0:
@@ -149,12 +219,12 @@ void writeGroup(const StoreDirConfig & store, Sink & sink, const PreparedPathReg
     sink << group.estimatedBytes;
 }
 
-PreparedPathRegistrationGroup readGroup(const StoreDirConfig & store, Source & source)
+PreparedPathRegistrationGroup readGroup(const StoreDirConfig & store, StringSource & source)
 {
     PreparedPathRegistrationGroup group;
     auto count = readCount(source);
     for (uint64_t i = 0; i < count; ++i) {
-        auto info = WorkerProto::Serialise<ValidPathInfo>::read(store, {.from = source, .version = workerVersion});
+        auto info = readValidPathInfo(store, source);
         auto disposition = readNum<uint8_t>(source);
         switch (static_cast<PathRegistrationDisposition>(disposition)) {
         case PathRegistrationDisposition::Insert:
@@ -183,12 +253,12 @@ void writeBatch(const StoreDirConfig & store, Sink & sink, const PreparedRealisa
     sink << batch.estimatedBytes;
 }
 
-PreparedRealisationBatch readBatch(const StoreDirConfig & store, Source & source)
+PreparedRealisationBatch readBatch(const StoreDirConfig & store, StringSource & source)
 {
-    PreparedRealisationBatch batch{.realisations = readVector<Realisation>(store, source)};
+    PreparedRealisationBatch batch{.realisations = readRealisations(store, source)};
     auto count = readCount(source);
     for (uint64_t i = 0; i < count; ++i) {
-        auto path = WorkerProto::Serialise<DrvOutput>::read(store, {.from = source, .version = workerVersion});
+        auto path = readDrvOutput(store, source);
         batch.pathPrerequisites.insert_or_assign(std::move(path), readNum<uint64_t>(source));
     }
     batch.estimatedBytes = readNum<uint64_t>(source);
@@ -202,11 +272,11 @@ void writeSignatures(const StoreDirConfig & store, Sink & sink, const AddSignatu
     sink << command.estimatedBytes;
 }
 
-AddSignaturesCommand readSignatures(const StoreDirConfig & store, Source & source)
+AddSignaturesCommand readSignatures(const StoreDirConfig & store, StringSource & source)
 {
     return {
         .path = readPath(store, source),
-        .signatures = readSet<Signature>(store, source),
+        .signatures = readSignatureSet(source),
         .estimatedBytes = readNum<uint64_t>(source),
     };
 }
@@ -251,6 +321,41 @@ RegistrationBrokerOp requestOperation(const RegistrationBrokerRequest & request)
                 return RegistrationBrokerOp::Quiesce;
         },
         request);
+}
+
+bool responseMatchesOperation(RegistrationBrokerOp operation, const RegistrationBrokerResponse & response)
+{
+    return std::visit(
+        [operation]<typename T>(const T &) {
+            if constexpr (std::is_same_v<T, RegistrationBrokerHandshakeResponse>)
+                return operation == RegistrationBrokerOp::Handshake;
+            else if constexpr (std::is_same_v<T, RegistrationBrokerAccepted>)
+                return operation == RegistrationBrokerOp::AcceptPathRegistrationGroup
+                       || operation == RegistrationBrokerOp::AcceptRealisationBatch
+                       || operation == RegistrationBrokerOp::AddSignatures
+                       || operation == RegistrationBrokerOp::Barrier;
+            else if constexpr (std::is_same_v<T, RegistrationBrokerPathInfo>)
+                return operation == RegistrationBrokerOp::QueryPendingPathInfo;
+            else if constexpr (std::is_same_v<T, RegistrationBrokerValidity>)
+                return operation == RegistrationBrokerOp::QueryPendingValidity;
+            else if constexpr (std::is_same_v<T, RegistrationBrokerPaths>)
+                return operation == RegistrationBrokerOp::SnapshotPendingPaths
+                       || operation == RegistrationBrokerOp::SnapshotPendingReferrers
+                       || operation == RegistrationBrokerOp::QueryPendingValidDerivers;
+            else if constexpr (std::is_same_v<T, RegistrationBrokerDerivationOutputs>)
+                return operation == RegistrationBrokerOp::QueryPendingDerivationOutputs;
+            else if constexpr (std::is_same_v<T, RegistrationBrokerStorePath>)
+                return operation == RegistrationBrokerOp::QueryPendingHashPart;
+            else if constexpr (std::is_same_v<T, RegistrationBrokerRealisation>)
+                return operation == RegistrationBrokerOp::QueryPendingRealisation;
+            else if constexpr (std::is_same_v<T, RegistrationBrokerMaintenanceLease>)
+                return operation == RegistrationBrokerOp::BeginMaintenance;
+            else if constexpr (std::is_same_v<T, RegistrationBrokerStats>)
+                return operation == RegistrationBrokerOp::GetStats;
+            else
+                return operation == RegistrationBrokerOp::EndMaintenance || operation == RegistrationBrokerOp::Quiesce;
+        },
+        response);
 }
 
 template<typename F>
@@ -383,8 +488,7 @@ readRegistrationBrokerRequest(const StoreDirConfig & store, const RegistrationBr
         case RegistrationBrokerOp::QueryPendingHashPart:
             return RegistrationBrokerRequest{RegistrationBrokerQueryPendingHashPart{readBoundedString(source)}};
         case RegistrationBrokerOp::QueryPendingRealisation:
-            return RegistrationBrokerRequest{RegistrationBrokerQueryPendingRealisation{
-                WorkerProto::Serialise<DrvOutput>::read(store, {.from = source, .version = workerVersion})}};
+            return RegistrationBrokerRequest{RegistrationBrokerQueryPendingRealisation{readDrvOutput(store, source)}};
         case RegistrationBrokerOp::Barrier:
             return RegistrationBrokerRequest{RegistrationBrokerBarrier{}};
         case RegistrationBrokerOp::BeginMaintenance:
@@ -408,6 +512,8 @@ RegistrationBrokerFrame makeRegistrationBrokerResponse(
     RegistrationBrokerOp operation,
     const RegistrationBrokerResponse & response)
 {
+    if (!responseMatchesOperation(operation, response))
+        throw Error("registration broker response does not match operation");
     return makePayload(requestId, operation, [&](Sink & sink) {
         std::visit(
             [&](const auto & value) {
@@ -464,10 +570,8 @@ readRegistrationBrokerResponse(const StoreDirConfig & store, const RegistrationB
             auto present = readNum<uint8_t>(source);
             if (present > 1)
                 throw Error("invalid registration broker optional value");
-            return RegistrationBrokerResponse{RegistrationBrokerPathInfo{
-                present ? std::optional{WorkerProto::Serialise<ValidPathInfo>::read(
-                              store, {.from = source, .version = workerVersion})}
-                        : std::nullopt}};
+            return RegistrationBrokerResponse{
+                RegistrationBrokerPathInfo{present ? std::optional{readValidPathInfo(store, source)} : std::nullopt}};
         }
         case RegistrationBrokerOp::QueryPendingValidity: {
             auto valid = readNum<uint8_t>(source);
@@ -479,20 +583,18 @@ readRegistrationBrokerResponse(const StoreDirConfig & store, const RegistrationB
         case RegistrationBrokerOp::SnapshotPendingReferrers:
         case RegistrationBrokerOp::QueryPendingValidDerivers:
             return RegistrationBrokerResponse{RegistrationBrokerPaths{
-                readSet<StorePath>(store, source), readNum<uint64_t>(source), readNum<uint64_t>(source)}};
+                readPathSet(store, source), readNum<uint64_t>(source), readNum<uint64_t>(source)}};
         case RegistrationBrokerOp::QueryPendingDerivationOutputs:
             return RegistrationBrokerResponse{RegistrationBrokerDerivationOutputs{
-                readMap<OutputName, StorePath>(store, source), readNum<uint64_t>(source), readNum<uint64_t>(source)}};
+                readDerivationOutputs(store, source), readNum<uint64_t>(source), readNum<uint64_t>(source)}};
         case RegistrationBrokerOp::QueryPendingHashPart:
             return RegistrationBrokerResponse{RegistrationBrokerStorePath{readOptionalPath(store, source)}};
         case RegistrationBrokerOp::QueryPendingRealisation: {
             auto present = readNum<uint8_t>(source);
             if (present > 1)
                 throw Error("invalid registration broker optional value");
-            return RegistrationBrokerResponse{RegistrationBrokerRealisation{
-                present ? std::optional{WorkerProto::Serialise<Realisation>::read(
-                              store, {.from = source, .version = workerVersion})}
-                        : std::nullopt}};
+            return RegistrationBrokerResponse{
+                RegistrationBrokerRealisation{present ? std::optional{readRealisation(store, source)} : std::nullopt}};
         }
         case RegistrationBrokerOp::BeginMaintenance:
             return RegistrationBrokerResponse{RegistrationBrokerMaintenanceLease{readNum<uint64_t>(source)}};
