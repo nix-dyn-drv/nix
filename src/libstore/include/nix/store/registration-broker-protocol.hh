@@ -258,8 +258,12 @@ readRegistrationBrokerRequest(const StoreDirConfig & store, const RegistrationBr
  * reported as `maxRegistrationBrokerFrameSize + 1`.
  */
 uint64_t measureRegistrationBrokerPathRegistrationFrameBody(const StoreDirConfig & store, const ValidPathInfos & infos);
+uint64_t measureRegistrationBrokerPathRegistrationFrameBody(
+    const StoreDirConfig & store, const PreparedPathRegistrationGroup & group);
 uint64_t measureRegistrationBrokerRealisationFrameBody(
     const StoreDirConfig & store, const std::vector<Realisation> & realisations);
+uint64_t measureRegistrationBrokerRealisationFrameBody(
+    const StoreDirConfig & store, const PreparedRealisationBatch & batch);
 uint64_t measureRegistrationBrokerAddSignaturesFrameBody(
     const StoreDirConfig & store, const StorePath & path, const std::set<Signature> & signatures);
 

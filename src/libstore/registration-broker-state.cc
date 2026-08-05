@@ -608,7 +608,15 @@ BrokerSequence RegistrationBrokerState::acceptPathRegistrationGroup(
             uint64_t pendingCharge = group.estimatedBytes;
             for (const auto & [_, effect] : effects)
                 pendingCharge = addBytes(pendingCharge, estimatePathIndex(effect.info, effect.staticOutputs));
+            auto preparationWatermark = impl->lastAccepted;
+            lock.unlock();
+            impl->checkFrameBound(
+                measureRegistrationBrokerPathRegistrationFrameBody(impl->store, group), std::nullopt);
             impl->checkPendingBound(pendingCharge);
+            lock.lock();
+            impl->checkAdmissionState();
+            if (impl->lastFlushed != durableWatermark || impl->lastAccepted != preparationWatermark)
+                continue;
             if (!impl->reserveCapacityOrWait(lock, pendingCharge))
                 continue;
 
@@ -724,7 +732,15 @@ BrokerSequence RegistrationBrokerState::acceptRealisationBatch(
             uint64_t pendingCharge = batch.estimatedBytes;
             for (const auto & [_, effect] : effects)
                 pendingCharge = addBytes(pendingCharge, estimateRealisationIndex(effect));
+            auto preparationWatermark = impl->lastAccepted;
+            lock.unlock();
+            impl->checkFrameBound(
+                measureRegistrationBrokerRealisationFrameBody(impl->store, batch), std::nullopt);
             impl->checkPendingBound(pendingCharge);
+            lock.lock();
+            impl->checkAdmissionState();
+            if (impl->lastFlushed != durableWatermark || impl->lastAccepted != preparationWatermark)
+                continue;
             if (!impl->reserveCapacityOrWait(lock, pendingCharge))
                 continue;
 

@@ -529,11 +529,27 @@ uint64_t measureRegistrationBrokerPathRegistrationFrameBody(const StoreDirConfig
     });
 }
 
+uint64_t measureRegistrationBrokerPathRegistrationFrameBody(
+    const StoreDirConfig & store, const PreparedPathRegistrationGroup & group)
+{
+    return measureRequestBody(RegistrationBrokerOp::AcceptPathRegistrationGroup, [&](Sink & sink) {
+        writeGroup(store, sink, group);
+    });
+}
+
 uint64_t measureRegistrationBrokerRealisationFrameBody(
     const StoreDirConfig & store, const std::vector<Realisation> & realisations)
 {
     return measureRequestBody(RegistrationBrokerOp::AcceptRealisationBatch, [&](Sink & sink) {
         writeBatchFields(store, sink, realisations, {}, 0);
+    });
+}
+
+uint64_t measureRegistrationBrokerRealisationFrameBody(
+    const StoreDirConfig & store, const PreparedRealisationBatch & batch)
+{
+    return measureRequestBody(RegistrationBrokerOp::AcceptRealisationBatch, [&](Sink & sink) {
+        writeBatch(store, sink, batch);
     });
 }
 

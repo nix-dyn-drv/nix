@@ -572,6 +572,22 @@ TEST(RegistrationBrokerState, fallback_frame_measurement_matches_real_encoder_fo
     StoreDirConfig store{durable.storeDir};
 
     {
+        ValidPathInfos infos{{durable.path, durable}};
+        RegistrationBrokerRequest request{RegistrationBrokerAcceptPathRegistrationGroup{
+            PreparedPathRegistrationGroup{
+                .paths = {{
+                    .info = durable,
+                    .disposition = PathRegistrationDisposition::Insert,
+                }},
+            }}};
+        auto frame = makeRegistrationBrokerRequest(store, 1, request);
+        auto encodedBodyBytes = frame.payload.size() + 3 * sizeof(uint64_t);
+        auto & group = std::get<RegistrationBrokerAcceptPathRegistrationGroup>(request).group;
+        EXPECT_EQ(measureRegistrationBrokerPathRegistrationFrameBody(store, infos), encodedBodyBytes);
+        EXPECT_EQ(measureRegistrationBrokerPathRegistrationFrameBody(store, group), encodedBodyBytes);
+    }
+
+    {
         RegistrationBrokerRequest request{RegistrationBrokerAddSignatures{AddSignaturesCommand{
             .path = durable.path,
             .signatures = highCardinalitySignatures(512, 98'283),
@@ -607,6 +623,61 @@ TEST(RegistrationBrokerState, fallback_frame_measurement_matches_real_encoder_fo
         EXPECT_THROW(state.addSignatures(command.path, std::move(command.signatures), source), Error);
         EXPECT_EQ(state.getStats().lastAcceptedSequence, 0);
     }
+}
+
+TEST(RegistrationBrokerState, fallback_frame_bound_includes_generated_realisation_prerequisites)
+{
+    FakeAdmissionSource source;
+    auto output = pathInfo("pending-output");
+    RegistrationBrokerState state{1};
+    auto outputSequence = state.acceptPathRegistrationGroup({{output.path, output}}, source);
+    StoreDirConfig store{output.storeDir};
+
+    PreparedRealisationBatch batch;
+    constexpr size_t realisationCount = 4'096;
+    batch.realisations.reserve(realisationCount);
+    auto drvPath = path("producer.drv");
+    for (size_t n = 0; n < realisationCount; ++n) {
+        auto suffix = std::to_string(n);
+        std::set<Signature> signatures;
+        if (n == 0)
+            signatures.insert(signature("payload", 49'700'000));
+        batch.realisations.push_back(Realisation{
+            UnkeyedRealisation{
+                .outPath = output.path,
+                .signatures = std::move(signatures),
+            },
+            DrvOutput{drvPath, "o" + std::string(4 - suffix.size(), '0') + suffix},
+        });
+    }
+
+    RegistrationBrokerRequest request{RegistrationBrokerAcceptRealisationBatch{std::move(batch)}};
+    auto & prepared = std::get<RegistrationBrokerAcceptRealisationBatch>(request).batch;
+    auto inputFrame = makeRegistrationBrokerRequest(store, 1, request);
+    auto inputBodyBytes = inputFrame.payload.size() + 3 * sizeof(uint64_t);
+    EXPECT_GT(inputBodyBytes, maxRegistrationBrokerFrameSize - (1ULL << 20));
+    EXPECT_LE(inputBodyBytes, maxRegistrationBrokerFrameSize);
+    EXPECT_EQ(
+        measureRegistrationBrokerRealisationFrameBody(store, prepared.realisations), inputBodyBytes);
+    inputFrame.payload.clear();
+    inputFrame.payload.shrink_to_fit();
+
+    for (const auto & realisation : prepared.realisations)
+        prepared.pathPrerequisites.insert_or_assign(realisation.id, outputSequence);
+    EXPECT_THROW(makeRegistrationBrokerRequest(store, 2, request), Error);
+    EXPECT_EQ(
+        measureRegistrationBrokerRealisationFrameBody(store, prepared), maxRegistrationBrokerFrameSize + 1);
+
+    EXPECT_THROW(state.acceptRealisationBatch(prepared.realisations, source), Error);
+    EXPECT_EQ(state.getStats().lastAcceptedSequence, outputSequence);
+
+    RegistrationBrokerState certifiedState{1};
+    auto certifiedOutputSequence = certifiedState.acceptPathRegistrationGroup({{output.path, output}}, source);
+    EXPECT_THROW(
+        certifiedState.acceptRealisationBatch(
+            std::move(prepared.realisations), source, inputBodyBytes),
+        Error);
+    EXPECT_EQ(certifiedState.getStats().lastAcceptedSequence, certifiedOutputSequence);
 }
 
 TEST(RegistrationBrokerState, accumulated_payloads_fit_within_the_reported_pending_memory_bound)
