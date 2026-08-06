@@ -1,56 +1,70 @@
-# Socket-native external builders
+# Socket-native external-builder MVP
 
 **Date:** 2026-08-06
-**Status:** Approved prototype design
+**Status:** Approved design, revised for performance-reconnaissance MVP
 **Target branch:** `slim-on-master`
 
 ## Summary
 
-Add an opt-in Unix-socket transport to Nix's experimental `external-builders` interface. A socket external builder is an already-running, explicitly configured service. For each derivation, Nix connects to that service and submits the normal external-build manifest without spawning a helper process.
+Add a Unix-socket transport to Nix's experimental `external-builders` interface so Nix can submit builds directly to an already-running persistent service without spawning one helper process per derivation.
 
-The first implementation preserves the ordinary external-builder output model:
+This is a working reconnaissance prototype, not an upstream-ready implementation. It should reuse the protocol and no-child-PID machinery from the earlier internal persistent-builder experiment rather than inventing an ad-hoc transport:
+
+- `src/libstore/include/nix/store/build/persistent-builder-protocol.hh` at `a2158179a`;
+- `src/libstore/unix/build/persistent-builder-protocol.cc` at `a2158179a`;
+- the submitted-worker lifecycle in `src/libstore/unix/build/derivation-builder.cc` at `a2158179a`;
+- the request/FD handling in `src/libstore/unix/build/persistent-builder-pool.cc` at `a2158179a`.
+
+The old pool launched and supervised a persistent builder inside Nix. This MVP keeps the protocol, descriptor passing, completion, and cancellation concepts but replaces the pool and launcher with a connection to a configured pre-existing socket.
+
+The build lifecycle is:
 
 ```text
 Nix build goal
-    -> socket Build request
+    -> connect to configured SOCK_SEQPACKET service
+    -> send Build request + PTY FD + lifecycle FD
     -> persistent service executes the builder
-    -> builder writes Nix-provided scratch output paths
-    -> socket Completed response
-    -> Nix validates, hashes, scans, moves, and registers outputs normally
+    -> builder writes Nix-provided scratch outputs
+    -> service sends Completed
+    -> Nix performs ordinary output validation and CA finalization
 ```
 
-Content-addressed output handling remains entirely in Nix. In particular, the socket service does not choose or submit final CA store paths. The existing write-back registration broker remains responsible for accelerating the final metadata registration step.
+The purpose is to measure whether removing `nn-forward`, per-build `execve()`, and the process/PTY adapter materially improves Chromium build time. Correct output behavior is required; exhaustive hardening, portability, and upstream API quality are not.
 
-This removes the current per-derivation `nn-forward` process and PTY handshake adapter. It does not remove per-edge filesystem view preparation, command execution, output capture, or Nix output finalization.
+## Scope
 
-## Goals
+### Included
 
-1. Execute ordinary external-builder derivations through one pre-existing persistent service with no per-build helper process.
-2. Preserve existing build logs, readiness handling, cancellation, exit status, output checking, CA hashing, reference scanning, and registration semantics.
-3. Support many concurrent builds safely.
-4. Fail clearly and deterministically when the service is unavailable or violates the protocol.
-5. Keep existing `program`/`args` external-builder entries behaviorally unchanged.
-6. Make a later multiplexed persistent control connection an implementation upgrade rather than a protocol redesign.
-7. Provide a controlled A/B harness switch between the existing relay path and the socket-native path.
+- A socket transport selected explicitly in an `external-builders` entry.
+- A pre-existing, harness-managed Unix `SOCK_SEQPACKET` service.
+- Reuse of the previous persistent-builder packet encoding and request state machine.
+- One socket connection per build for the first implementation.
+- PTY FD passing for readiness and logs.
+- A per-build lifecycle FD for completion and cancellation.
+- No child PID in Nix for socket-backed builds.
+- Normal external-builder scratch output behavior.
+- Nix-side CA hashing, reference scanning, final path computation, and registration.
+- Concurrent requests to one persistent `nix-ninja exec-serve` process.
+- A harness switch between the existing `nn-forward` relay and direct socket submission.
+- Focused unit/functional tests needed to trust correctness and timing results.
 
-## Non-goals
+### Deferred
 
-The first implementation does not:
+- Nix launching, supervising, restarting, or shutting down the service.
+- Multiplexing many builds over one retained control connection.
+- `builder-rpc-v0` output submission.
+- A public/general protocol commitment or stable compatibility guarantees.
+- Cross-platform support.
+- Authentication beyond the explicitly configured socket and its filesystem permissions.
+- Exhaustive hostile-input testing, fuzzing, and every failure-injection permutation.
+- Refactoring the prototype into ideal upstream abstractions.
+- Automatic fallback from socket mode to the process transport.
 
-- launch, supervise, restart, or shut down the persistent service;
-- multiplex multiple builds over one retained control connection;
-- implement `builder-rpc-v0` output submission for socket builders;
-- change Nix's output registration or content-addressing algorithms;
-- eliminate the service's per-build command child process;
-- sandbox the persistent service or change its credentials per request;
-- fall back to a process external builder after a socket failure;
-- support non-Linux hosts or non-Unix transports.
-
-The service lifecycle belongs to the harness or service manager. A later design may add Nix-managed lifecycle without changing the request protocol.
+The implementation may carry prototype naming and narrowly-scoped branches where that substantially reduces time to a Chromium measurement. It must not silently weaken output correctness.
 
 ## Configuration
 
-Existing entries remain valid:
+Existing process entries remain unchanged:
 
 ```json
 {
@@ -60,7 +74,7 @@ Existing entries remain valid:
 }
 ```
 
-A socket entry is written as:
+The MVP adds:
 
 ```json
 {
@@ -70,186 +84,140 @@ A socket entry is written as:
 }
 ```
 
-`systems` and `requiredSystemFeatures` retain their current matching semantics. Exactly one transport is selected:
+`systems` and `requiredSystemFeatures` retain their current matching behavior. A socket entry requires an absolute socket path and rejects simultaneous `program`/`args`. The configured endpoint is trusted equivalently to the existing configured executable.
 
-- process transport requires `program` and permits `args`;
-- socket transport requires an absolute `socket` bound as `SOCK_SEQPACKET`, requires `protocol = "external-build-v1"`, and rejects `program` or non-empty `args`.
+Socket v1 supports ordinary external-builder outputs only. A derivation requiring `builder-rpc-v0` is rejected clearly instead of entering an untested partial mode.
 
-Unknown protocols, relative socket paths, contradictory fields, and missing transport fields fail while parsing the setting. A configured socket endpoint is trusted to the same degree as a configured executable. Configuration access and Unix socket permissions are the trust boundary.
+## Reused protocol
 
-Socket v1 rejects derivations requiring `builder-rpc-v0` with a direct diagnostic. Recursive output submission may be added separately after the ordinary output path is validated.
-
-## Architecture
+Restore/adapt the old `PersistentBuilderMessage` wire implementation rather than redesigning it. The relevant messages are:
 
 ```text
-client
-  | worker protocol
-  v
-Nix daemon worker / build goal
-  | one external-build-v1 control connection per active build
-  | + PTY slave FD
-  | + lifecycle socket FD
-  v
-pre-existing persistent external-builder service
-  | child command
-  v
-compiler / linker / action
+Hello
+Build
+Accepted
+Error
+Completed
+Cancel
 ```
 
-The socket service may handle many accepted connections concurrently. Nix's normal build scheduling remains the concurrency authority.
+The server sends `Hello` after accepting a connection. Nix sends one `Build` packet with two `SCM_RIGHTS` descriptors:
 
-The first implementation opens one control connection per build. This is a socket creation, not a process creation. Per-build logs and lifecycle use dedicated descriptors, so the control connection is not required after acceptance.
+1. the PTY slave used for the existing readiness byte, stdout/stderr, and structured logs;
+2. one end of a per-build lifecycle socket pair.
 
-### Future multiplexing
+The service replies with `Accepted` on the control connection. It writes the existing `\x02\n` readiness record and build logs through the PTY. It sends `Completed(requestId, waitStatus, diagnostic)` through the lifecycle socket after command execution and service-side output capture finish.
 
-Every request carries a unique request ID. Logs use a per-build PTY and completion/cancellation use a per-build lifecycle socket. Consequently, a later multiplexed implementation can retain a negotiated control connection and send several request-ID-tagged `Build` messages over it. The build request, executor, output model, and lifecycle protocol do not change; only control-connection pooling and concurrent submission are added.
+The old bounded packet codec, request-ID checks, FD-count checks, and POSIX wait-status representation are retained. The MVP may use the existing 8 MiB packet bound. Chromium runs already use the lean-manifest setting, so proving a general large-manifest transport is deferred.
 
-## Protocol
+### Build request
 
-The transport uses a framed Unix-domain `SOCK_SEQPACKET` protocol named `external-build-v1`. Packets contain a fixed magic, wire version, message tag, bounded payload length, and message-specific payload. The implementation rejects unknown tags, unsupported versions, oversized payloads, trailing bytes, missing descriptors, and extra descriptors.
+Reuse `PersistentBuildRequest` and extend it only with fields needed to represent today's external-builder manifest without writing `build.json`:
 
-The message state machine is:
+- request ID and derivation name;
+- builder argv;
+- rewritten environment;
+- physical working directory;
+- input paths when the lean-manifest lever is off;
+- scratch output name/path pairs;
+- logical and physical store directories;
+- sandbox and physical temporary directory prefixes.
+
+The service uses the same logical-store and sandbox-temporary-path mapping rules as the current `manifest_command()`. Shinobi's `jitNativePath` spec remains a pass-as-file input; this protocol removes only `build.json`, not the existing native edge specification.
+
+## Nix lifecycle
+
+The existing `ExternalDerivationBuilder` continues to prepare locks, scratch outputs, environment, temporary directories, and the log PTY. For a socket entry it then:
+
+1. connects to the configured endpoint;
+2. validates the server's `Hello`;
+3. creates a lifecycle socket pair;
+4. constructs and sends `PersistentBuildRequest` with the PTY and service lifecycle FDs;
+5. waits for matching `Accepted`;
+6. records a socket-backed build state instead of a `Pid`;
+7. returns the normal PTY master to the build goal.
+
+The previous submitted-worker changes to `DerivationBuilderImpl` are the implementation reference for a build with no child PID. On PTY EOF, `unprepareBuild()` reads the matching terminal completion from the lifecycle FD and uses its wait status in the existing success/failure path.
+
+On cancellation, Nix sends `Cancel`. The service kills and reaps the command process group and reports terminal completion. For the MVP, the old bounded cancellation behavior is sufficient.
+
+Connection, handshake, or protocol failure fails the affected build. There is no process fallback. A subsequent build opens a fresh connection, so an externally restarted service can recover without a Nix restart.
+
+## Outputs and CA behavior
+
+This MVP follows the normal external-builder path.
+
+The request contains the same environment and `scratchOutputs` mapping that Nix currently writes into `build.json`. The command or `exec-serve` capture logic writes those scratch paths. A successful `Completed` reports only build status; it does not submit a final store path.
+
+Nix then runs its existing `registerOutputs()` path:
+
+1. verify every declared scratch output;
+2. canonicalize metadata;
+3. scan references;
+4. hash content;
+5. compute the final CA store path;
+6. move the output into place;
+7. register path metadata and the derivation realisation.
+
+When the daemon uses `local-writeback`, the final registration continues through the daemon-wide broker. Socket execution must therefore produce the same output identities and store metadata as the relay transport.
+
+## Shinobi service
+
+`nix-ninja exec-serve` gains an `external-build-v1` listener mode using the restored packet codec. It:
+
+- accepts concurrent connections;
+- sends `Hello`;
+- receives one request and its two descriptors;
+- acknowledges ownership with `Accepted`;
+- converts the request into the existing native or shell execution representation;
+- writes readiness and logs through the passed PTY;
+- preserves direct-command versus Bash classification;
+- performs existing output capture;
+- sends the real wait status or a capture failure through the lifecycle FD;
+- handles `Cancel` by terminating the command process group.
+
+The existing legacy stream listener and `nn-forward` remain available for the A/B baseline.
+
+## Harness
+
+Add a simple mode switch:
 
 ```text
-connect
-  <- Hello(protocol, capabilities, maxParallelRequests)
-  -> Build(requestId, manifestSize, manifest FD, PTY FD, lifecycle FD)
-  <- Accepted(requestId)
-  [control connection may close]
-
-lifecycle FD:
-  -> Cancel(requestId)              optional
-  <- Completed(requestId, waitStatus, diagnostic)
+EXTB_TRANSPORT=relay   # existing nn-forward path
+EXTB_TRANSPORT=socket  # new direct Nix -> exec-serve path
 ```
 
-The manifest carries the same logical fields as today's `build.json`: builder, arguments, environment, system, temporary directories, logical and physical store directories, input paths when enabled, and scratch output paths. Nix serializes it into a sealed `memfd` rather than writing and rereading `build.json`. Before submission Nix applies `F_SEAL_WRITE`, `F_SEAL_GROW`, `F_SEAL_SHRINK`, and `F_SEAL_SEAL`. The service verifies the advertised size, file size, and seals before parsing. This prevents mutation after acceptance and avoids Unix packet-size limits. The service then applies the same logical-store and sandbox-temporary-path mappings as the current `exec-serve` manifest parser.
+Both modes use the same executor binary, build plan, environment, overlay, store variant, and job counts. The harness starts `exec-serve` before the Nix daemon and treats a missing socket as a startup error.
 
-The build packet transfers exactly three descriptors with `SCM_RIGHTS`, in a fixed order:
+Do not change ZFS settings, concurrency, chunking, farm behavior, or cache levers in the transport A/B. Those are separate experiments.
 
-1. the sealed manifest `memfd`;
-2. the PTY slave used for readiness, structured logs, stdout, and stderr;
-3. one end of a per-build lifecycle socket pair.
+## Focused verification
 
-The control packet remains small regardless of manifest size. The manifest has an explicit maximum size, and its JSON strings and collections retain the existing external-builder semantic checks. Control-packet collection and string limits match or tighten the previous persistent-builder protocol limits.
+The MVP needs enough evidence to make its performance result meaningful:
 
-## Build lifecycle
+1. Restore/adapt the previous protocol round-trip and FD-count unit tests.
+2. Add configuration tests for a valid socket entry and conflicting process/socket fields.
+3. Add one functional ordinary-output build through a fake persistent service.
+4. Add one floating recursive CA output test proving Nix computes and registers the final path.
+5. Add one command-failure test proving failed scratch output is not registered.
+6. Add one cancellation test proving the service reaps the command.
+7. Run several independent builds concurrently through one service PID and verify no `nn-forward` process is involved.
+8. Keep the existing process external-builder functional test passing.
+9. Run the relevant libstore tests and Shinobi tests.
 
-### Submission and readiness
+After those pass, validate on the preserved Chromium store:
 
-Nix prepares the derivation exactly as for an ordinary external builder: output locks, scratch output paths, rewritten environment, temporary directories, log PTY, and output bookkeeping are established before submission.
+1. capture the current relay run's completion, no-op, and small incremental timings;
+2. rebuild Nix and Shinobi with socket support;
+3. restart against the same completed store state;
+4. capture socket-mode no-op and the same incremental edits;
+5. use equivalent fresh ZFS snapshots for any cold relay/socket comparison;
+6. record executor counts, process counts, CPU utilization, wall time, and final store validity.
 
-Nix connects to the configured socket and waits up to two seconds for a valid `Hello`. It sends `Build` plus the three descriptors and waits up to two seconds for the matching `Accepted`. Acceptance means that the service owns the request and lifecycle descriptor; it does not mean that the command has started. Build execution itself has no transport-specific timeout; the derivation's existing timeout remains authoritative.
+The prototype succeeds if socket mode completes correct CA builds, preserves Chromium incremental behavior, spawns no per-edge relay, and yields trustworthy comparative timing. It does not need an upstream-quality public interface or exhaustive production hardening.
 
-The service prepares the build view and writes the existing `\x02\n` readiness record to the PTY immediately before command execution can produce log output. Nix continues to consume readiness and logs using its existing builder-output path.
+## Follow-up boundary
 
-### Execution and output capture
+If the timing result justifies further work, the next iteration can retain control connections and multiplex request-ID-tagged builds. Because logs and lifecycle are already per-build descriptors, that change can reuse the same request and completion protocol.
 
-The service executes the manifest command with the supplied environment and working directory. Shinobi's service may choose its direct Rust argv path or Bash fallback exactly as it does today.
-
-For every declared output, the command or service-side capture logic writes the Nix-provided scratch output path. On successful command exit, service-side capture must also succeed before the service reports success. Capture failures are reported as failed completions.
-
-The service never reports a final store path. After a successful `Completed`, Nix runs the ordinary `registerOutputs()` flow. That flow checks declared outputs, canonicalizes metadata, scans references, hashes contents, computes CA paths, moves outputs into place, and registers paths and realisations. With `local-writeback`, the final registration uses the daemon-wide broker exactly as it does for process external builders.
-
-### Completion
-
-`Completed.waitStatus` uses the POSIX wait-status representation expected by Nix rather than an ambiguous shell exit code. `diagnostic` is bounded and supplements, rather than replaces, the PTY log.
-
-Nix accepts one terminal completion per request. A mismatched request ID, duplicate completion, invalid status, malformed message, or lifecycle EOF before completion fails the build. Output registration never begins after an invalid or failed completion.
-
-### Cancellation
-
-When Nix cancels a build, it sends `Cancel` over the lifecycle socket. The service terminates the complete command process group, reaps it, skips successful output capture, and returns one terminal `Completed`. Nix waits up to two seconds for this acknowledgement, then closes the lifecycle socket and fails the build if the service does not respond.
-
-Closing the control connection after `Accepted` does not cancel a build. Closing the lifecycle connection or losing its peer does cancel it. This separation permits future control-connection multiplexing.
-
-## Failure behavior
-
-- Connect failure, `Hello` timeout, protocol mismatch, or rejection before `Accepted` fails the build as an external-builder setup failure.
-- There is no implicit process fallback. Silent fallback would change the execution environment and invalidate performance measurements.
-- A service disconnect after `Accepted` fails only the affected request. Scratch outputs are not registered.
-- The next build opens a fresh connection, allowing an externally restarted service to recover without restarting Nix.
-- A command failure is reported with its real wait status and accumulated build log.
-- A capture failure is a build failure even when the command itself exited successfully.
-- Nix closes all received/sent descriptors on every error path.
-- The service must reject requests above its advertised concurrency rather than accepting work it cannot track.
-
-The socket service is explicitly trusted and normally runs outside Nix's per-build sandbox. This matches the current Shinobi `exec-serve` deployment. General credential-changing or sandbox-provider semantics require a separate design.
-
-## Implementation boundaries
-
-### Nix
-
-- Extend `ExternalBuilder` with a validated process-or-socket transport variant.
-- Add bounded `external-build-v1` framing and message types.
-- Serialize each manifest into a sealed `memfd` and transfer it with the build descriptors.
-- Add a socket-backed `ExternalDerivationBuilder` execution path that owns no child PID.
-- Reuse the existing PTY reader and output-finalization path.
-- Track a lifecycle descriptor in place of `pid` for socket builds.
-- Integrate cancellation and terminal completion into `killChild()` and `unprepareBuild()` without affecting process builders.
-- Retain the current process builder implementation as the default and compatibility reference.
-
-The previous internal persistent-builder prototype is a reference for descriptor passing, wait-status handling, cancellation, and no-PID builder state. Its executable pooling and daemon-owned service lifecycle are not restored for this prototype.
-
-### Shinobi
-
-- Add `external-build-v1` listener support to `nix-ninja exec-serve`.
-- Refactor manifest parsing so the same execution preparation consumes an in-memory manifest rather than a `build.json` path.
-- Write readiness and logs to the passed PTY.
-- Send completion and handle cancellation on the lifecycle socket.
-- Preserve direct-command versus Bash classification and existing capture behavior.
-- Keep `nn-forward` and the legacy stream protocol available for controlled A/B comparison during validation.
-
-### Harness
-
-Add an environment switch selecting one of:
-
-```text
-relay   = process external builder -> nn-forward -> exec.sock
-socket  = Nix socket external builder -> exec-serve
-```
-
-Both modes use the same persistent executor binary, build plan, store, job count, environment, and overlay. The harness starts `exec-serve` before the Nix daemon and stops it afterward. A missing socket is a startup error in socket mode.
-
-## Verification
-
-### Unit tests
-
-- Parse and serialize legacy process entries without behavior changes.
-- Parse a valid socket entry.
-- Reject mixed, missing, relative-path, and unsupported-protocol configurations.
-- Round-trip every protocol frame.
-- Reject malformed headers, unknown tags, oversized strings/collections, truncated packets, trailing bytes, invalid statuses, mismatched request IDs, and incorrect FD counts.
-- Reject an unsealed, writable, resized, or size-mismatched manifest descriptor.
-- Verify the state machine accepts exactly one terminal completion.
-
-### Functional tests
-
-- A fake persistent service builds an ordinary derivation, streams logs, writes `$out`, and produces the expected result.
-- A floating recursive CA derivation is written to its scratch output by the service; Nix computes the expected final CA path, registers its path info and realisation, and treats a second build as already valid.
-- Existing process external-builder tests pass unchanged.
-- Socket mode rejects `builder-rpc-v0` with the documented diagnostic.
-- Command failure, capture failure, disconnect before acceptance, disconnect after acceptance, malformed response, readiness timeout, completion timeout, and service rejection all fail without registering an output.
-- Cancellation kills and reaps the complete command process group and leaves no accepted output.
-- Thirty-two independent builds execute concurrently through one service PID. The test records concurrent service requests and proves no configured helper executable ran.
-- Service restart between two builds succeeds through fresh connections without restarting the Nix process.
-
-### Integration and performance validation
-
-Run the Chromium harness first in legacy relay mode and then in socket mode against equivalent fresh store snapshots. Record:
-
-- cold wall time;
-- executor completions and direct/Bash split;
-- process counts, proving `nn-forward` is absent in socket mode;
-- CPU utilization and compiler-count sawtooth;
-- no-op wall time;
-- one leaf edit and repeat;
-- one medium edit and repeat;
-- CA path validity and final build success.
-
-The socket transport is validated when it completes a full Chromium build correctly, retains incremental behavior, spawns no per-edge relay process, and shows no regression in output identities or existing external-builder behavior. Performance improvement is measured but is not a correctness gate.
-
-## Rollout
-
-The feature remains behind the existing experimental `external-builders` gate and requires an explicit socket entry. Legacy process entries are unaffected. The Chromium harness exposes socket mode as opt-in until correctness and incremental measurements are complete.
-
-After validation, multiplexing may replace per-build control connections. Nix-managed service lifecycle, `builder-rpc-v0`, and general sandbox-provider semantics each require separate follow-up designs.
+Nix-managed service lifecycle, general sandbox-provider semantics, `builder-rpc-v0`, large-manifest transport, and upstream cleanup remain independent follow-up work.
