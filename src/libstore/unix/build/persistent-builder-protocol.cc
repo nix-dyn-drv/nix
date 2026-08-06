@@ -141,6 +141,11 @@ std::string encodePersistentBuilderMessage(const PersistentBuilderMessage & mess
                 writeBoundedString(sink, request.cwd);
                 writeStrings(sink, request.inputPaths);
                 writePairs(sink, request.scratchOutputs, "output");
+                writeBoundedString(sink, request.topTmpDir);
+                writeBoundedString(sink, request.tmpDirInSandbox);
+                writeBoundedString(sink, request.storeDir);
+                writeBoundedString(sink, request.realStoreDir);
+                writeBoundedString(sink, request.system);
             },
             [&](const PersistentBuildStarted & started) {
                 if (started.pid <= 0)
@@ -211,6 +216,11 @@ decodePersistentBuilderMessage(std::string_view packet, std::vector<AutoCloseFD>
                 .cwd = readBoundedString(source),
                 .inputPaths = readStrings(source),
                 .scratchOutputs = readPairs(source, "output"),
+                .topTmpDir = readBoundedString(source),
+                .tmpDirInSandbox = readBoundedString(source),
+                .storeDir = readBoundedString(source),
+                .realStoreDir = readBoundedString(source),
+                .system = readBoundedString(source),
             };
             break;
         case PersistentBuilderMessageType::Started: {

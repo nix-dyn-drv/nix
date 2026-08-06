@@ -1,6 +1,11 @@
 #include "derivation-builder-impl.hh"
 #include "nix/store/build/child.hh"
 #include "nix/store/globals.hh"
+#include "nix/util/terminal.hh"
+
+#include <atomic>
+#include <fcntl.h>
+#include <termios.h>
 
 namespace nix {
 
@@ -38,6 +43,57 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
     {
         if (drvOptions.getRequiredSystemFeatures(drv).count("recursive-nix"))
             throw Error("'recursive-nix' is not supported yet by external derivation builders");
+
+        if (!externalBuilder.socket.empty()) {
+            if (usingSubmitted)
+                throw Error("builder RPC is not supported by socket-native external builders yet");
+            if (buildUser)
+                throw Error("build users are not supported by socket-native external builders yet");
+
+            static std::atomic<uint64_t> nextRequestId{1};
+            PersistentBuildRequest request{
+                .requestId = nextRequestId.fetch_add(1, std::memory_order_relaxed),
+                .derivationName = drv.name,
+                .outputName = "",
+                .argv = {drv.builder},
+                .environment = {},
+                .cwd = tmpDir.native(),
+                .inputPaths = {},
+                .scratchOutputs = {},
+                .topTmpDir = topTmpDir.native(),
+                .tmpDirInSandbox = tmpDirInSandbox().native(),
+                .storeDir = store.storeDir,
+                .realStoreDir = store.config->realStoreDir.get().string(),
+                .system = drv.platform,
+            };
+            for (auto & arg : drv.args)
+                request.argv.push_back(rewriteStrings(arg, inputRewrites));
+            for (auto & [name, value] : env)
+                request.environment.emplace_back(name, rewriteStrings(value, inputRewrites));
+
+            static const bool leanManifest =
+                graduatedProtoEnabled(settings.externalBuilderLeanManifest, "NIX_PROTO_EXTB_LEAN_MANIFEST");
+            if (!leanManifest)
+                for (auto & input : inputPaths)
+                    request.inputPaths.push_back(store.printStorePath(input));
+            for (auto & [name, output] : scratchOutputs)
+                request.scratchOutputs.emplace_back(name, store.printStorePath(output));
+
+            std::string slaveName = getPtsName(builderOut.get());
+            AutoCloseFD slave{open(slaveName.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC)};
+            if (!slave)
+                throw SysError("opening pseudoterminal slave for socket-native external builder");
+            struct termios term;
+            if (tcgetattr(slave.get(), &term))
+                throw SysError("getting pseudoterminal attributes");
+            cfmakeraw(&term);
+            if (tcsetattr(slave.get(), TCSANOW, &term))
+                throw SysError("putting pseudoterminal into raw mode");
+
+            socketExternalBuild =
+                submitSocketExternalBuild(externalBuilder.socket, request, slave.get());
+            return;
+        }
 
         auto json = nlohmann::json::object();
 

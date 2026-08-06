@@ -168,6 +168,12 @@ void DerivationBuilderImpl::killSandbox(bool getStats)
 
 bool DerivationBuilderImpl::killChild()
 {
+    if (cancelSocketExternalBuildRequest()) {
+        killSandbox(true);
+        miscMethods->childTerminated();
+        return true;
+    }
+
     bool ret = pid != -1;
     if (ret) {
         /* If we're using a build user, then there is a tricky race
@@ -263,7 +269,9 @@ SingleDrvOutputs DerivationBuilderImpl::unprepareBuild()
     static const bool waitBeforeKill = getEnv("NIX_PROTO_WAIT_BEFORE_KILL").value_or("1") != "0";
     static const bool waitBeforeKillDebug = getEnv("NIX_PROTO_WAIT_BEFORE_KILL_DEBUG").value_or("") == "1";
     int status;
-    if (waitBeforeKill && pid != -1) {
+    if (socketExternalBuild) {
+        status = finishSocketExternalBuildRequest();
+    } else if (waitBeforeKill && pid != -1) {
         pid_t raw = pid;
         bool exited = false;
         /* ~200 ms bounded, so a genuinely hung builder still dies. The window
@@ -350,11 +358,15 @@ SingleDrvOutputs DerivationBuilderImpl::unprepareBuild()
 
         cleanupBuild(false);
 
+        std::string extraMessage =
+            diskFull ? "\nnote: build failure may have been caused by lack of free disk space" : "";
+        if (!socketExternalBuildDiagnostic.empty())
+            extraMessage += "\nexternal builder: " + socketExternalBuildDiagnostic;
         throw BuilderFailureError{
             !derivationType.isSandboxed() || diskFull ? BuildResult::Failure::TransientFailure
                                                       : BuildResult::Failure::PermanentFailure,
             status,
-            diskFull ? "\nnote: build failure may have been caused by lack of free disk space" : "",
+            std::move(extraMessage),
         };
     }
 
@@ -640,7 +652,8 @@ std::optional<Descriptor> DerivationBuilderImpl::startBuild()
     /* Start a child process to build the derivation. */
     startChild();
 
-    pid.setSeparatePG(true);
+    if (pid != -1)
+        pid.setSeparatePG(true);
 
     processSandboxSetupMessages();
 
@@ -798,12 +811,23 @@ void DerivationBuilderImpl::processSandboxSetupMessages()
             try {
                 return readLine(builderOut.get());
             } catch (Error & e) {
-                auto status = pid != -1 ? pid.wait() : 0;
+                int status = 0;
+                std::string lifecycleDiagnostic;
+                if (socketExternalBuild) {
+                    status = finishSocketExternalBuildRequest();
+                    lifecycleDiagnostic = socketExternalBuildDiagnostic;
+                    miscMethods->childTerminated();
+                } else if (pid != -1) {
+                    status = pid.wait();
+                }
+                auto detail = lifecycleDiagnostic.empty()
+                                  ? (status ? statusToString(status) : "no status")
+                                  : lifecycleDiagnostic;
                 e.addTrace(
                     {},
                     "while waiting for the build environment for '%s' to initialize (%s, previous messages: %s)",
                     store.printStorePath(drvPath),
-                    status ? statusToString(status) : "no status",
+                    detail,
                     concatStringsSep("|", msgs));
                 throw;
             }
@@ -819,6 +843,36 @@ void DerivationBuilderImpl::processSandboxSetupMessages()
         debug("sandbox setup: " + msg);
         msgs.push_back(std::move(msg));
     }
+}
+
+int DerivationBuilderImpl::finishSocketExternalBuildRequest()
+{
+    assert(socketExternalBuild);
+    auto build = std::move(*socketExternalBuild);
+    socketExternalBuild.reset();
+    socketExternalBuildDiagnostic.clear();
+    try {
+        auto completed = nix::finishSocketExternalBuild(std::move(build));
+        socketExternalBuildDiagnostic = std::move(completed.diagnostic);
+        return int(completed.exitStatus);
+    } catch (Error & error) {
+        socketExternalBuildDiagnostic = error.what();
+        return 1 << 8;
+    }
+}
+
+bool DerivationBuilderImpl::cancelSocketExternalBuildRequest() noexcept
+{
+    if (!socketExternalBuild)
+        return false;
+    auto build = std::move(*socketExternalBuild);
+    socketExternalBuild.reset();
+    try {
+        nix::cancelSocketExternalBuild(std::move(build));
+    } catch (...) {
+        ignoreExceptionInDestructor();
+    }
+    return true;
 }
 
 void DerivationBuilderImpl::initEnv()

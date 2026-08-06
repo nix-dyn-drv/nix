@@ -5,6 +5,7 @@ sources += files(
   'build/external-derivation-builder.cc',
   'build/hook-instance.cc',
   'build/persistent-builder-protocol.cc',
+  'build/socket-external-builder.cc',
   'pathlocks.cc',
   'user-lock.cc',
 )

@@ -2,6 +2,7 @@
 
 #include "nix/store/aws-creds.hh"
 #include "nix/store/build/derivation-builder.hh"
+#include "nix/store/build/socket-external-builder.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/local-store.hh"
 #include "nix/store/user-lock.hh"
@@ -31,6 +32,10 @@ protected:
      * The process ID of the builder.
      */
     Pid pid;
+
+    /** A build whose process is owned by a socket-native external service. */
+    std::optional<SocketExternalBuild> socketExternalBuild;
+    std::string socketExternalBuildDiagnostic;
 
     LocalStore & store;
 
@@ -308,6 +313,9 @@ protected:
 #endif
 
 private:
+
+    int finishSocketExternalBuildRequest();
+    bool cancelSocketExternalBuildRequest() noexcept;
 
     /**
      * Fill in the environment for the builder.

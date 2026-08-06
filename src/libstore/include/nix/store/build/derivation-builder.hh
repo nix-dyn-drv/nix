@@ -236,6 +236,13 @@ struct ExternalBuilder
     std::filesystem::path program;
     std::vector<std::string> args;
     /**
+     * Prototype socket-native transport.  Exactly one of `program` and
+     * `socket` is set.  Socket entries currently support only the private
+     * `external-build-v1` protocol.
+     */
+    std::filesystem::path socket;
+    std::string protocol;
+    /**
      * Optional selection refinement: when non-empty, this entry only matches
      * derivations whose `requiredSystemFeatures` contain ALL of these
      * features. Lets specific derivations opt in to an external builder

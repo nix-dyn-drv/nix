@@ -48,6 +48,11 @@ struct PersistentBuildRequest
     std::string cwd;
     std::vector<std::string> inputPaths;
     std::vector<std::pair<std::string, std::string>> scratchOutputs;
+    std::string topTmpDir;
+    std::string tmpDirInSandbox;
+    std::string storeDir;
+    std::string realStoreDir;
+    std::string system;
     bool operator==(const PersistentBuildRequest &) const = default;
 };
 
