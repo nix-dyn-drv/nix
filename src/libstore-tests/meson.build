@@ -83,6 +83,7 @@ sources = files(
   'outputs-spec.cc',
   'path-info.cc',
   'path.cc',
+  'persistent-builder-protocol.cc',
   'realisation.cc',
   'references.cc',
   'registration-broker-protocol.cc',

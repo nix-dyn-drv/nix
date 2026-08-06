@@ -26,6 +26,7 @@ headers = [ config_pub_h ] + files(
   'build/derived-output-goal.hh',
   'build/drv-output-substitution-goal.hh',
   'build/goal.hh',
+  'build/persistent-builder-protocol.hh',
   'build/substitution-goal.hh',
   'build/worker.hh',
   'builtins.hh',
