@@ -66,6 +66,15 @@ PersistentBuilderHello receiveHello(Descriptor control, std::string_view expecte
     return std::move(*hello);
 }
 
+std::pair<AutoCloseFD, PersistentBuilderHello>
+connectSocketExternalBuilder(const std::filesystem::path & socketPath, std::string_view expectedProtocol)
+{
+    auto control = createSeqPacketSocket();
+    nix::connect(control.get(), socketPath);
+    auto hello = receiveHello(control.get(), expectedProtocol);
+    return {std::move(control), std::move(hello)};
+}
+
 void validateAcceptedReply(const ReceivedPersistentBuilderMessage & reply, uint64_t requestId)
 {
     if (auto * error = std::get_if<PersistentBuilderError>(&reply.message)) {
@@ -93,6 +102,23 @@ PersistentBuildCompleted receiveCompletion(Descriptor lifecycle, uint64_t reques
     if (completed->requestId != requestId)
         throw PersistentBuilderProtocolError("external builder Completed request ID mismatch");
     return std::move(*completed);
+}
+
+SocketExternalBuild
+submitSocketExternalBuildRequest(Descriptor control, const PersistentBuildRequest & request, Descriptor pty)
+{
+    auto [clientLifecycle, serviceLifecycle] = createLifecycleSocketPair();
+    std::array<Descriptor, 2> descriptors{pty, serviceLifecycle.get()};
+    sendPersistentBuilderMessage(control, request, descriptors);
+
+    auto reply = recvPersistentBuilderMessage(control);
+    validateAcceptedReply(reply, request.requestId);
+
+    return SocketExternalBuild{
+        .requestId = request.requestId,
+        .lifecycle = std::move(clientLifecycle),
+        .lease = {},
+    };
 }
 
 } // namespace
@@ -175,14 +201,29 @@ SocketExternalBuild SocketExternalBuilderPool::submit(
             std::lock_guard lock(state->mutex);
             request.requestId = state->nextRequestId++;
         }
-        auto start = Clock::now();
-        try {
-            auto build = submitSocketExternalBuild(socketPath, request, pty);
+        auto connectStart = Clock::now();
+        auto connected = [&] {
+            try {
+                return connectSocketExternalBuilder(socketPath, protocol);
+            } catch (...) {
+                std::lock_guard lock(state->mutex);
+                ++state->stats.protocolFailures;
+                throw;
+            }
+        }();
+        {
             std::lock_guard lock(state->mutex);
             ++state->stats.connections;
             ++state->stats.handshakes;
+            state->stats.connectHelloNs += elapsedNs(connectStart);
+        }
+
+        auto submitStart = Clock::now();
+        try {
+            auto build = submitSocketExternalBuildRequest(connected.first.get(), request, pty);
+            std::lock_guard lock(state->mutex);
             ++state->stats.requests;
-            state->stats.connectHelloNs += elapsedNs(start);
+            state->stats.submitAcceptedNs += elapsedNs(submitStart);
             return build;
         } catch (...) {
             std::lock_guard lock(state->mutex);
@@ -201,9 +242,7 @@ SocketExternalBuild SocketExternalBuilderPool::submit(
     if (!endpoint->control) {
         auto start = Clock::now();
         try {
-            auto control = createSeqPacketSocket();
-            nix::connect(control.get(), socketPath);
-            auto hello = receiveHello(control.get(), protocol);
+            auto [control, hello] = connectSocketExternalBuilder(socketPath, protocol);
             if (hello.executionModel != "threaded-submit")
                 throw PersistentBuilderProtocolError(
                     "external-build-v2 execution model is '%s', expected 'threaded-submit'", hello.executionModel);
@@ -225,13 +264,10 @@ SocketExternalBuild SocketExternalBuilderPool::submit(
         throw PersistentBuilderProtocolError(
             "external builder is at advertised capacity (%d requests)", endpoint->capacity);
 
-    auto [clientLifecycle, serviceLifecycle] = createLifecycleSocketPair();
-    std::array<Descriptor, 2> descriptors{pty, serviceLifecycle.get()};
     auto start = Clock::now();
+    SocketExternalBuild build;
     try {
-        sendPersistentBuilderMessage(endpoint->control.get(), request, descriptors);
-        auto reply = recvPersistentBuilderMessage(endpoint->control.get());
-        validateAcceptedReply(reply, request.requestId);
+        build = submitSocketExternalBuildRequest(endpoint->control.get(), request, pty);
     } catch (...) {
         try {
             endpoint->control.close();
@@ -245,12 +281,8 @@ SocketExternalBuild SocketExternalBuilderPool::submit(
     ++endpoint->active;
     ++state->stats.requests;
     state->stats.submitAcceptedNs += elapsedNs(start);
-    auto lease = std::make_shared<SocketExternalBuilderLease>(state, endpoint);
-    return SocketExternalBuild{
-        .requestId = request.requestId,
-        .lifecycle = std::move(clientLifecycle),
-        .lease = std::move(lease),
-    };
+    build.lease = std::make_shared<SocketExternalBuilderLease>(state, endpoint);
+    return build;
 }
 
 SocketExternalBuild submitSocketExternalBuild(
@@ -259,24 +291,8 @@ SocketExternalBuild submitSocketExternalBuild(
     if (request.requestId == 0)
         throw PersistentBuilderProtocolError("external builder request ID must be nonzero");
 
-    auto control = createSeqPacketSocket();
-    nix::connect(control.get(), socketPath);
-
-    receiveHello(control.get(), "external-build-v1");
-
-    auto [clientLifecycle, serviceLifecycle] = createLifecycleSocketPair();
-
-    std::array<Descriptor, 2> descriptors{pty, serviceLifecycle.get()};
-    sendPersistentBuilderMessage(control.get(), request, descriptors);
-
-    auto reply = recvPersistentBuilderMessage(control.get());
-    validateAcceptedReply(reply, request.requestId);
-
-    return SocketExternalBuild{
-        .requestId = request.requestId,
-        .lifecycle = std::move(clientLifecycle),
-        .lease = {},
-    };
+    auto [control, hello] = connectSocketExternalBuilder(socketPath, "external-build-v1");
+    return submitSocketExternalBuildRequest(control.get(), request, pty);
 }
 
 PersistentBuildCompleted finishSocketExternalBuild(SocketExternalBuild build)
