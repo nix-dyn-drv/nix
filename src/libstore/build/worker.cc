@@ -55,7 +55,7 @@ Worker::~Worker()
 
 #ifndef _WIN32
     if (socketExternalBuilderPool_ && getEnv("NIX_PROTO_EXTB_SOCKET_STATS").value_or("") == "1")
-        socketExternalBuilderPool_->logSummary();
+        socketExternalBuilderPool_->logSummaryAndReset();
 #endif
 
     assert(expectedSubstitutions == 0);
@@ -67,7 +67,7 @@ Worker::~Worker()
 SocketExternalBuilderPool & Worker::getSocketExternalBuilderPool()
 {
     if (!socketExternalBuilderPool_)
-        socketExternalBuilderPool_ = std::make_unique<SocketExternalBuilderPool>();
+        socketExternalBuilderPool_ = &processSocketExternalBuilderPool();
     return *socketExternalBuilderPool_;
 }
 #endif

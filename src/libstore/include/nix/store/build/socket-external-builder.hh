@@ -50,11 +50,15 @@ public:
         Descriptor pty);
 
     SocketExternalBuilderStatsSnapshot snapshot() const;
-    void logSummary() const;
+    SocketExternalBuilderStatsSnapshot takeStats();
+    void logSummaryAndReset();
     void recordRestrictedDaemonSetup(std::chrono::nanoseconds elapsed);
     void recordSubmittedOutputCheck(std::chrono::nanoseconds elapsed);
     void recordRealisationRegistration(std::chrono::nanoseconds elapsed);
 };
+
+/** One pool per daemon client process, shared by all Worker operations. */
+SocketExternalBuilderPool & processSocketExternalBuilderPool();
 
 SocketExternalBuild submitSocketExternalBuild(
     const std::filesystem::path & socketPath, const PersistentBuildRequest & request, Descriptor pty);

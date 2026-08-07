@@ -8,6 +8,7 @@
 #include <map>
 #include <mutex>
 #include <sys/socket.h>
+#include <unistd.h>
 
 namespace nix {
 
@@ -159,20 +160,36 @@ SocketExternalBuilderPool::SocketExternalBuilderPool()
 
 SocketExternalBuilderPool::~SocketExternalBuilderPool() = default;
 
+SocketExternalBuilderPool & processSocketExternalBuilderPool()
+{
+    static SocketExternalBuilderPool pool;
+    return pool;
+}
+
 SocketExternalBuilderStatsSnapshot SocketExternalBuilderPool::snapshot() const
 {
     std::lock_guard lock(state->mutex);
     return state->stats;
 }
 
-void SocketExternalBuilderPool::logSummary() const
+SocketExternalBuilderStatsSnapshot SocketExternalBuilderPool::takeStats()
 {
-    auto stats = snapshot();
+    std::lock_guard lock(state->mutex);
+    auto stats = state->stats;
+    state->stats = {};
+    return stats;
+}
+
+void SocketExternalBuilderPool::logSummaryAndReset()
+{
+    auto stats = takeStats();
     constexpr uint64_t nsPerMs = 1000000;
     printInfo(
-        "socket external builder: connections=%d handshakes=%d requests=%d reconnects=%d protocol-failures=%d "
+        "socket external builder: pid=%d delta=1 connections=%d handshakes=%d requests=%d reconnects=%d "
+        "protocol-failures=%d "
         "connect-hello-ms=%d submit-accepted-ms=%d restricted-daemon-ms=%d submitted-check-ms=%d "
         "realisation-registration-ms=%d",
+        getpid(),
         stats.connections,
         stats.handshakes,
         stats.requests,

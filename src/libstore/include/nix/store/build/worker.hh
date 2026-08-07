@@ -116,7 +116,7 @@ class Worker : public Builder
 private:
 
 #ifndef _WIN32
-    std::unique_ptr<SocketExternalBuilderPool> socketExternalBuilderPool_;
+    SocketExternalBuilderPool * socketExternalBuilderPool_ = nullptr;
 #endif
 
     /* Note: the worker should only have strong pointers to the
