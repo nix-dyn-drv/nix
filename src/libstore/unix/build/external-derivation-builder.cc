@@ -3,7 +3,6 @@
 #include "nix/store/globals.hh"
 #include "nix/util/terminal.hh"
 
-#include <atomic>
 #include <fcntl.h>
 #include <termios.h>
 
@@ -14,14 +13,17 @@ namespace {
 struct ExternalDerivationBuilder : DerivationBuilderImpl
 {
     ExternalBuilder externalBuilder;
+    SocketExternalBuilderPool & socketPool;
 
     ExternalDerivationBuilder(
         LocalStore & store,
         std::shared_ptr<DerivationBuilderCallbacks> miscMethods,
         DerivationBuilderParams params,
-        ExternalBuilder externalBuilder)
+        ExternalBuilder externalBuilder,
+        SocketExternalBuilderPool & socketPool)
         : DerivationBuilderImpl(store, miscMethods, std::move(params))
         , externalBuilder(std::move(externalBuilder))
+        , socketPool(socketPool)
     {
         experimentalFeatureSettings.require(Xp::ExternalBuilders);
     }
@@ -50,9 +52,8 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
             if (buildUser)
                 throw Error("build users are not supported by socket-native external builders yet");
 
-            static std::atomic<uint64_t> nextRequestId{1};
             PersistentBuildRequest request{
-                .requestId = nextRequestId.fetch_add(1, std::memory_order_relaxed),
+                .requestId = 0,
                 .derivationName = drv.name,
                 .outputName = "",
                 .argv = {drv.builder},
@@ -91,7 +92,7 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
                 throw SysError("putting pseudoterminal into raw mode");
 
             socketExternalBuild =
-                submitSocketExternalBuild(externalBuilder.socket, request, slave.get());
+                socketPool.submit(externalBuilder.socket, externalBuilder.protocol, std::move(request), slave.get());
             return;
         }
 
@@ -180,9 +181,11 @@ DerivationBuilderUnique makeExternalDerivationBuilder(
     LocalStore & store,
     std::shared_ptr<DerivationBuilderCallbacks> miscMethods,
     DerivationBuilderParams params,
-    const ExternalBuilder & handler)
+    const ExternalBuilder & handler,
+    SocketExternalBuilderPool & socketPool)
 {
-    return DerivationBuilderUnique(new ExternalDerivationBuilder(store, miscMethods, std::move(params), handler));
+    return DerivationBuilderUnique(
+        new ExternalDerivationBuilder(store, miscMethods, std::move(params), handler, socketPool));
 }
 
 } // namespace nix

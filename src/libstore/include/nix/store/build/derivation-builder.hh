@@ -17,6 +17,8 @@
 
 namespace nix {
 
+class SocketExternalBuilderPool;
+
 /**
  * Rethrow the current exception as a subclass of `Error`.
  */
@@ -274,7 +276,8 @@ DerivationBuilderUnique makeExternalDerivationBuilder(
     LocalStore & store,
     std::shared_ptr<DerivationBuilderCallbacks> miscMethods,
     DerivationBuilderParams params,
-    const ExternalBuilder & handler);
+    const ExternalBuilder & handler,
+    SocketExternalBuilderPool & socketPool);
 #endif
 
 } // namespace nix

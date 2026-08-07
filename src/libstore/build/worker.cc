@@ -12,6 +12,7 @@
 #include "nix/store/build/derivation-trampoline-goal.hh"
 #ifndef _WIN32 // TODO Enable building on Windows
 #  include "nix/store/build/hook-instance.hh"
+#  include "nix/store/build/socket-external-builder.hh"
 #endif
 #include "nix/util/signals.hh"
 #include "nix/store/globals.hh"
@@ -56,6 +57,15 @@ Worker::~Worker()
     assert(expectedDownloadSize == 0);
     assert(expectedNarSize == 0);
 }
+
+#ifndef _WIN32
+SocketExternalBuilderPool & Worker::getSocketExternalBuilderPool()
+{
+    if (!socketExternalBuilderPool_)
+        socketExternalBuilderPool_ = std::make_unique<SocketExternalBuilderPool>();
+    return *socketExternalBuilderPool_;
+}
+#endif
 
 template<class G, typename... Args>
 std::shared_ptr<G> Worker::initGoalIfNeeded(std::weak_ptr<G> & goal_weak, Args &&... args)

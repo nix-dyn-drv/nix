@@ -236,9 +236,8 @@ Goal::Co DerivationBuildingGoal::gaveUpOnSubstitution()
             worker.store.computeFSClosure(drv->inputs, inputPaths);
         }
         if (statsOn) {
-            closureNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             std::chrono::steady_clock::now() - t0)
-                             .count();
+            closureNs +=
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
             auto n = ++closureGoals;
             if (n % 200 == 0)
                 printError(
@@ -1011,7 +1010,8 @@ Goal::Co DerivationBuildingGoal::buildLocally(
                                 localBuildCap.localStore,
                                 std::make_shared<DerivationBuildingGoalCallbacks>(*this, openLogFile, closeLogFile),
                                 std::move(params),
-                                *localBuildCap.externalBuilder)
+                                *localBuildCap.externalBuilder,
+                                worker.getSocketExternalBuilderPool())
                           : makeDerivationBuilder(
                                 localBuildCap.localStore,
                                 std::make_shared<DerivationBuildingGoalCallbacks>(*this, openLogFile, closeLogFile),

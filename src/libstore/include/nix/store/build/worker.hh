@@ -27,6 +27,7 @@ struct PathSubstitutionGoal;
 class DrvOutputSubstitutionGoal;
 class BuildTraceTrampolineGoal;
 class DerivedOutputGoal;
+class SocketExternalBuilderPool;
 
 /**
  * Workaround for not being able to declare a something like
@@ -113,6 +114,10 @@ private:
 class Worker : public Builder
 {
 private:
+
+#ifndef _WIN32
+    std::unique_ptr<SocketExternalBuilderPool> socketExternalBuilderPool_;
+#endif
 
     /* Note: the worker should only have strong pointers to the
        top-level goals. */
@@ -278,6 +283,10 @@ public:
 
     Worker(Store & store, Store & evalStore);
     ~Worker();
+
+#ifndef _WIN32
+    SocketExternalBuilderPool & getSocketExternalBuilderPool();
+#endif
 
     /**
      * Make a goal (with caching).
