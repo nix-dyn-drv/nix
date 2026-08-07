@@ -1,7 +1,7 @@
 # Pooled submitted-output socket external builder
 
 **Date:** 2026-08-07
-**Status:** Draft for written review
+**Status:** Approved for implementation
 **Nix branch:** `slim-on-master`
 **Shinobi branch:** `feat/extb-workers`
 
