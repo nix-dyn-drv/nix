@@ -998,8 +998,16 @@ void DerivationBuilderImpl::startDaemon()
     state_.lock()->addedPaths.clear();
 
     auto socketName = ".nix-socket";
-    std::filesystem::path socketPath = tmpDir / socketName;
-    env["NIX_REMOTE"] = "unix://" + (tmpDirInSandbox() / socketName).native();
+    std::filesystem::path socketPath;
+    if (usingSubmitted) {
+        auto socketDir = createTempDir("", "nix-submit", 0700);
+        submittedDaemonSocketDir.emplace(socketDir);
+        socketPath = socketDir / socketName;
+        env["NIX_REMOTE"] = "unix://" + socketPath.native();
+    } else {
+        socketPath = tmpDir / socketName;
+        env["NIX_REMOTE"] = "unix://" + (tmpDirInSandbox() / socketName).native();
+    }
 
     daemonSocket = createUnixDomainSocket(socketPath, 0600);
 
@@ -1101,6 +1109,7 @@ void DerivationBuilderImpl::stopDaemon()
 
     // release the socket.
     daemonSocket.close();
+    submittedDaemonSocketDir.reset();
 }
 
 void DerivationBuilderImpl::addDependencyImpl(const StorePath & path) {}

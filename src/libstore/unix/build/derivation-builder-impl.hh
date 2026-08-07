@@ -6,6 +6,7 @@
 #include "nix/store/globals.hh"
 #include "nix/store/local-store.hh"
 #include "nix/store/user-lock.hh"
+#include "nix/util/file-system.hh"
 
 namespace nix {
 
@@ -151,6 +152,13 @@ protected:
      * The recursive Nix daemon socket.
      */
     AutoCloseFD daemonSocket;
+
+    /**
+     * Submitted socket builders run outside the build sandbox and need the
+     * restricted daemon's physical socket path. Deep rooted stores can exceed
+     * sockaddr_un::sun_path, so those sockets live in a short private temp dir.
+     */
+    std::optional<AutoDelete> submittedDaemonSocketDir;
 
     /**
      * The daemon main thread.
