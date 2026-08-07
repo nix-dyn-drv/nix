@@ -26,6 +26,7 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
         , socketPool(socketPool)
     {
         experimentalFeatureSettings.require(Xp::ExternalBuilders);
+        socketExternalBuilderPool = &socketPool;
     }
 
     std::filesystem::path tmpDirInSandbox() override
@@ -47,15 +48,17 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
             throw Error("'recursive-nix' is not supported yet by external derivation builders");
 
         if (!externalBuilder.socket.empty()) {
-            if (usingSubmitted)
-                throw Error("builder RPC is not supported by socket-native external builders yet");
+            if (usingSubmitted && externalBuilder.protocol != "external-build-v2")
+                throw Error("builder-rpc-v0 socket external builds require external-build-v2");
+            if (usingSubmitted && (drv.outputs.size() != 1 || !drv.outputs.contains("out")))
+                throw Error("socket submitted builds require exactly one output named 'out'");
             if (buildUser)
                 throw Error("build users are not supported by socket-native external builders yet");
 
             PersistentBuildRequest request{
                 .requestId = 0,
                 .derivationName = drv.name,
-                .outputName = "",
+                .outputName = usingSubmitted ? "out" : "",
                 .argv = {drv.builder},
                 .environment = {},
                 .cwd = tmpDir.native(),
@@ -77,8 +80,9 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
             if (!leanManifest)
                 for (auto & input : inputPaths)
                     request.inputPaths.push_back(store.printStorePath(input));
-            for (auto & [name, output] : scratchOutputs)
-                request.scratchOutputs.emplace_back(name, store.printStorePath(output));
+            if (!usingSubmitted)
+                for (auto & [name, output] : scratchOutputs)
+                    request.scratchOutputs.emplace_back(name, store.printStorePath(output));
 
             std::string slaveName = getPtsName(builderOut.get());
             AutoCloseFD slave{open(slaveName.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC)};

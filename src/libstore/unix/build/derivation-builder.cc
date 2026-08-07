@@ -20,6 +20,7 @@
 #include "nix/store/build/derivation-env-desugar.hh"
 #include "nix/util/terminal.hh"
 #include "nix/store/filetransfer.hh"
+#include "nix/util/finally.hh"
 
 #include <chrono>
 #include <thread>
@@ -970,6 +971,13 @@ void DerivationBuilderImpl::initEnv()
 
 void DerivationBuilderImpl::startDaemon()
 {
+    auto started = std::chrono::steady_clock::now();
+    auto record = Finally([&] {
+        if (usingSubmitted && socketExternalBuilderPool)
+            socketExternalBuilderPool->recordRestrictedDaemonSetup(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started));
+    });
+
     if (usingSubmitted) {
         experimentalFeatureSettings.require(Xp::DynamicDerivations);
     } else {
@@ -1902,6 +1910,13 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs()
 
 SingleDrvOutputs DerivationBuilderImpl::checkSubmittedOutputs()
 {
+    auto started = std::chrono::steady_clock::now();
+    auto record = Finally([&] {
+        if (socketExternalBuilderPool)
+            socketExternalBuilderPool->recordSubmittedOutputCheck(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started));
+    });
+
     // Submitted outputs from the recursive nix daemon
     // It's fine to lock here since all other threads with the reference have been shut down.
     auto submittedOutputs(this->submittedOutputs.lock());
@@ -1947,7 +1962,16 @@ SingleDrvOutputs DerivationBuilderImpl::checkSubmittedOutputs()
         };
 
         store.signRealisation(realisation);
-        store.registerDrvOutput(realisation, NoCheckSigs);
+        {
+            auto registrationStarted = std::chrono::steady_clock::now();
+            auto recordRegistration = Finally([&] {
+                if (socketExternalBuilderPool)
+                    socketExternalBuilderPool->recordRealisationRegistration(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - registrationStarted));
+            });
+            store.registerDrvOutput(realisation, NoCheckSigs);
+        }
         builtOutputs.emplace(outputName, realisation);
 
         // TODO: handle --check

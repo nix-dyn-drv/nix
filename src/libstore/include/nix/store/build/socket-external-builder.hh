@@ -50,6 +50,7 @@ public:
         Descriptor pty);
 
     SocketExternalBuilderStatsSnapshot snapshot() const;
+    void logSummary() const;
     void recordRestrictedDaemonSetup(std::chrono::nanoseconds elapsed);
     void recordSubmittedOutputCheck(std::chrono::nanoseconds elapsed);
     void recordRealisationRegistration(std::chrono::nanoseconds elapsed);

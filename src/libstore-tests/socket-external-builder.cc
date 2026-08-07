@@ -232,6 +232,18 @@ TEST(SocketExternalBuilderPool, recordsOneShotVersion1PhasesSeparately)
     EXPECT_GT(stats.submitAcceptedNs, 0);
 }
 
+TEST(SocketExternalBuilderPool, recordsSubmittedGoalPhases)
+{
+    SocketExternalBuilderPool pool;
+    pool.recordRestrictedDaemonSetup(std::chrono::nanoseconds{11});
+    pool.recordSubmittedOutputCheck(std::chrono::nanoseconds{13});
+    pool.recordRealisationRegistration(std::chrono::nanoseconds{17});
+    auto stats = pool.snapshot();
+    EXPECT_EQ(stats.restrictedDaemonSetupNs, 11);
+    EXPECT_EQ(stats.submittedOutputCheckNs, 13);
+    EXPECT_EQ(stats.realisationRegistrationNs, 17);
+}
+
 TEST(SocketExternalBuilderPool, rejectsASecondRequestAtAdvertisedCapacity)
 {
     SocketPath socketPath;

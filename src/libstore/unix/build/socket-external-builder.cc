@@ -1,4 +1,5 @@
 #include "nix/store/build/socket-external-builder.hh"
+#include "nix/util/logging.hh"
 #include "nix/util/unix-domain-socket.hh"
 
 #include <array>
@@ -162,6 +163,26 @@ SocketExternalBuilderStatsSnapshot SocketExternalBuilderPool::snapshot() const
 {
     std::lock_guard lock(state->mutex);
     return state->stats;
+}
+
+void SocketExternalBuilderPool::logSummary() const
+{
+    auto stats = snapshot();
+    constexpr uint64_t nsPerMs = 1000000;
+    printInfo(
+        "socket external builder: connections=%d handshakes=%d requests=%d reconnects=%d protocol-failures=%d "
+        "connect-hello-ms=%d submit-accepted-ms=%d restricted-daemon-ms=%d submitted-check-ms=%d "
+        "realisation-registration-ms=%d",
+        stats.connections,
+        stats.handshakes,
+        stats.requests,
+        stats.reconnects,
+        stats.protocolFailures,
+        stats.connectHelloNs / nsPerMs,
+        stats.submitAcceptedNs / nsPerMs,
+        stats.restrictedDaemonSetupNs / nsPerMs,
+        stats.submittedOutputCheckNs / nsPerMs,
+        stats.realisationRegistrationNs / nsPerMs);
 }
 
 void SocketExternalBuilderPool::recordRestrictedDaemonSetup(std::chrono::nanoseconds elapsed)

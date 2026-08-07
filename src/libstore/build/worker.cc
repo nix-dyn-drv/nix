@@ -53,6 +53,11 @@ Worker::~Worker()
        their destructors). */
     topGoals.clear();
 
+#ifndef _WIN32
+    if (socketExternalBuilderPool_ && getEnv("NIX_PROTO_EXTB_SOCKET_STATS").value_or("") == "1")
+        socketExternalBuilderPool_->logSummary();
+#endif
+
     assert(expectedSubstitutions == 0);
     assert(expectedDownloadSize == 0);
     assert(expectedNarSize == 0);

@@ -28,6 +28,8 @@ private:
 
 protected:
 
+    SocketExternalBuilderPool * socketExternalBuilderPool = nullptr;
+
     /**
      * The process ID of the builder.
      */
