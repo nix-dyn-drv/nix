@@ -237,8 +237,9 @@ struct ExternalBuilder
     std::vector<std::string> args;
     /**
      * Prototype socket-native transport.  Exactly one of `program` and
-     * `socket` is set.  Socket entries currently support only the private
-     * `external-build-v1` protocol.
+     * `socket` is set. Socket entries support the private
+     * `external-build-v1` one-shot protocol and the private
+     * `external-build-v2` retained-control-connection protocol.
      */
     std::filesystem::path socket;
     std::string protocol;

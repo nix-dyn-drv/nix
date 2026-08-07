@@ -7,23 +7,21 @@ nix::ExternalBuilder adl_serializer<nix::ExternalBuilder>::from_json(const json 
 {
     using namespace nix;
     auto obj = getObject(json);
-    auto program = obj.contains("program")
-                       ? std::filesystem::path{getString(valueAt(obj, "program"))}
-                       : std::filesystem::path{};
-    auto socket = obj.contains("socket")
-                      ? std::filesystem::path{getString(valueAt(obj, "socket"))}
-                      : std::filesystem::path{};
+    auto program =
+        obj.contains("program") ? std::filesystem::path{getString(valueAt(obj, "program"))} : std::filesystem::path{};
+    auto socket =
+        obj.contains("socket") ? std::filesystem::path{getString(valueAt(obj, "socket"))} : std::filesystem::path{};
     auto protocol = obj.contains("protocol") ? getString(valueAt(obj, "protocol")) : std::string{};
-    auto args = obj.contains("args") ? static_cast<std::vector<std::string>>(valueAt(obj, "args"))
-                                     : std::vector<std::string>{};
+    auto args =
+        obj.contains("args") ? static_cast<std::vector<std::string>>(valueAt(obj, "args")) : std::vector<std::string>{};
 
     if (program.empty() == socket.empty())
         throw Error("external builder must set exactly one of 'program' and 'socket'");
     if (!socket.empty()) {
         if (!socket.is_absolute())
             throw Error("external builder socket path must be absolute");
-        if (protocol != "external-build-v1")
-            throw Error("external builder socket protocol must be 'external-build-v1'");
+        if (protocol != "external-build-v1" && protocol != "external-build-v2")
+            throw Error("external builder socket protocol must be 'external-build-v1' or 'external-build-v2'");
         if (!args.empty())
             throw Error("external builder socket entry cannot set 'args'");
     } else if (!protocol.empty())
