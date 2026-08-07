@@ -11,6 +11,7 @@
 #include "nix/store/registration-broker-client.hh"
 #include "nix/store/registration-broker.hh"
 #include "nix/store/store-open.hh"
+#include "nix/store/write-back-local-store.hh"
 #include "nix/store/tests/libstore.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/hash.hh"
@@ -23,6 +24,7 @@ class RegistrationBrokerIPCTest : public ::testing::Test
 {
 protected:
     EnableExperimentalFeature caDerivations{"ca-derivations"};
+    EnableExperimentalFeature writeBackStore{"write-back-store"};
     std::filesystem::path root = createTempDir();
     AutoDelete deleteRoot{root, true};
     ref<LocalStore> ordinary = openStore(fmt("local?root=%s", root.string())).cast<LocalStore>();
@@ -63,6 +65,54 @@ protected:
         return std::get<RegistrationBrokerErrorResponse>(readRegistrationBrokerResponse(*ordinary->config, frame));
     }
 };
+
+TEST_F(RegistrationBrokerIPCTest, accepted_path_is_immediately_visible_to_the_registering_write_back_store)
+{
+    auto ep = endpoint();
+    RegistrationBrokerLimits limits;
+    limits.flushDelay = std::chrono::hours{1};
+    RegistrationBrokerServer server{ordinary->config, ep, limits};
+    auto config = make_ref<WriteBackLocalStoreConfig>(
+        StoreReference::Params{{"root", root.string()}, {"registration-flush-delay", "3600000"}});
+    config->injectRegistrationBrokerEndpoint(ep);
+    auto writeBack = make_ref<WriteBackLocalStore>(config);
+    auto info = pathInfo("same-client");
+
+    EXPECT_FALSE(writeBack->isValidPath(info.path));
+    writeBack->registerValidPath(info);
+
+    EXPECT_TRUE(writeBack->isValidPath(info.path));
+    EXPECT_EQ(writeBack->queryPathInfo(info.path)->path, info.path);
+}
+
+TEST_F(RegistrationBrokerIPCTest, accepted_derivation_is_immediately_queryable_by_the_registering_write_back_store)
+{
+    auto ep = endpoint();
+    RegistrationBrokerLimits limits;
+    limits.flushDelay = std::chrono::hours{1};
+    RegistrationBrokerServer server{ordinary->config, ep, limits};
+    auto config = make_ref<WriteBackLocalStoreConfig>(
+        StoreReference::Params{{"root", root.string()}, {"registration-flush-delay", "3600000"}});
+    config->injectRegistrationBrokerEndpoint(ep);
+    auto writeBack = make_ref<WriteBackLocalStore>(config);
+    Derivation derivation{
+        .outputs =
+            {{"out",
+              DerivationOutput{DerivationOutput::CAFloating{
+                  .method = ContentAddressMethod::Raw::NixArchive,
+                  .hashAlgo = HashAlgorithm::SHA256,
+              }}}},
+        .platform = "x86_64-linux",
+        .builder = "/bin/sh",
+        .name = "same-client-derivation",
+    };
+
+    auto drvPath = writeBack->writeDerivation(derivation);
+
+    EXPECT_TRUE(writeBack->isValidPath(drvPath));
+    EXPECT_NO_THROW(writeBack->readDerivation(drvPath));
+    EXPECT_NO_THROW(writeBack->queryPartialDerivationOutputMap(drvPath));
+}
 
 TEST_F(RegistrationBrokerIPCTest, authenticated_handshake_creates_private_socket_and_reports_epoch)
 {

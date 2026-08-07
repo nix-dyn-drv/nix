@@ -45,7 +45,7 @@ struct RegistrationBrokerFrame
     std::string payload;
 };
 
-constexpr uint64_t registrationBrokerProtocolVersion = 1;
+constexpr uint64_t registrationBrokerProtocolVersion = 2;
 constexpr uint64_t maxRegistrationBrokerFrameSize = 64ULL << 20;
 
 struct RegistrationBrokerHandshake
@@ -200,7 +200,7 @@ struct RegistrationBrokerPaths
 
 struct RegistrationBrokerDerivationOutputs
 {
-    PreparedDerivationOutputs outputs;
+    std::optional<PreparedDerivationOutputs> outputs;
     uint64_t epoch;
     uint64_t snapshotSequence;
 };

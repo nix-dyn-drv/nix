@@ -235,8 +235,6 @@ std::optional<PreparedDerivationOutputs> RegistrationBrokerClient::queryPendingD
 {
     auto response = takeResponse<RegistrationBrokerDerivationOutputs>(
         impl->call(RegistrationBrokerQueryPendingDerivationOutputs{path}));
-    if (response.outputs.empty())
-        return std::nullopt;
     return std::move(response.outputs);
 }
 

@@ -924,7 +924,7 @@ RegistrationBrokerPaths RegistrationBrokerState::queryPendingValidDerivers(const
 RegistrationBrokerDerivationOutputs RegistrationBrokerState::queryPendingDerivationOutputs(const StorePath & path) const
 {
     std::lock_guard lock{impl->mutex};
-    PreparedDerivationOutputs outputs;
+    std::optional<PreparedDerivationOutputs> outputs;
     if (auto i = impl->derivationOutputs.find(path); i != impl->derivationOutputs.end())
         outputs = i->second.rbegin()->second;
     return {.outputs = std::move(outputs), .epoch = impl->epoch, .snapshotSequence = impl->lastAccepted};

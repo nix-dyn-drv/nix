@@ -304,7 +304,8 @@ TEST(RegistrationBrokerState, publishes_every_pending_query_index_atomically)
     EXPECT_EQ(derivers.snapshotSequence, sequence);
 
     auto outputs = state.queryPendingDerivationOutputs(drv.path);
-    EXPECT_EQ(outputs.outputs, (PreparedDerivationOutputs{{"out", output}}));
+    ASSERT_TRUE(outputs.outputs);
+    EXPECT_EQ(*outputs.outputs, (PreparedDerivationOutputs{{"out", output}}));
     EXPECT_EQ(outputs.snapshotSequence, sequence);
 
     EXPECT_EQ(state.queryPendingHashPart(sameHashLater.path.hashPart()), sameHashEarlier.path);
@@ -383,14 +384,16 @@ TEST(RegistrationBrokerState, evicts_only_committed_contributions_from_every_ind
     EXPECT_EQ(state.queryPendingPathInfo(drv.path)->sigs, (std::set{signature("later")}));
     EXPECT_EQ(state.snapshotPendingReferrers(input.path).paths, (StorePathSet{drv.path}));
     EXPECT_EQ(state.queryPendingValidDerivers(output.path).paths, (StorePathSet{drv.path}));
-    EXPECT_EQ(state.queryPendingDerivationOutputs(drv.path).outputs, (PreparedDerivationOutputs{{"out", output.path}}));
+    ASSERT_TRUE(state.queryPendingDerivationOutputs(drv.path).outputs);
+    EXPECT_EQ(
+        *state.queryPendingDerivationOutputs(drv.path).outputs, (PreparedDerivationOutputs{{"out", output.path}}));
     EXPECT_EQ(state.queryPendingHashPart(drv.path.hashPart()), drv.path);
 
     auto signatureBatch = state.selectFlushBatch(true);
     EXPECT_EQ(signatureBatch.through, signatureUpdate);
     state.completeFlush(signatureBatch.through);
     EXPECT_FALSE(state.queryPendingPathInfo(drv.path));
-    EXPECT_TRUE(state.queryPendingDerivationOutputs(drv.path).outputs.empty());
+    EXPECT_FALSE(state.queryPendingDerivationOutputs(drv.path).outputs);
 
     DrvOutput id{drv.path, "out"};
     auto firstRealisation = state.acceptRealisationBatch(

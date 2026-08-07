@@ -677,7 +677,9 @@ RegistrationBrokerFrame makeRegistrationBrokerResponse(
                     writeSet(store, sink, value.paths);
                     sink << value.epoch << value.snapshotSequence;
                 } else if constexpr (std::is_same_v<T, RegistrationBrokerDerivationOutputs>) {
-                    writeMap(store, sink, value.outputs);
+                    sink << uint8_t(value.outputs.has_value());
+                    if (value.outputs)
+                        writeMap(store, sink, *value.outputs);
                     sink << value.epoch << value.snapshotSequence;
                 } else if constexpr (std::is_same_v<T, RegistrationBrokerStorePath>) {
                     writeOptionalPath(store, sink, value.path);
@@ -748,9 +750,16 @@ readRegistrationBrokerResponse(const StoreDirConfig & store, const RegistrationB
         case RegistrationBrokerOp::QueryPendingValidDerivers:
             return RegistrationBrokerResponse{RegistrationBrokerPaths{
                 readPathSet(store, source), readNum<uint64_t>(source), readNum<uint64_t>(source)}};
-        case RegistrationBrokerOp::QueryPendingDerivationOutputs:
+        case RegistrationBrokerOp::QueryPendingDerivationOutputs: {
+            auto present = readNum<uint8_t>(source);
+            if (present > 1)
+                throw Error("invalid registration broker boolean value");
+            std::optional<PreparedDerivationOutputs> outputs;
+            if (present)
+                outputs = readDerivationOutputs(store, source);
             return RegistrationBrokerResponse{RegistrationBrokerDerivationOutputs{
-                readDerivationOutputs(store, source), readNum<uint64_t>(source), readNum<uint64_t>(source)}};
+                std::move(outputs), readNum<uint64_t>(source), readNum<uint64_t>(source)}};
+        }
         case RegistrationBrokerOp::QueryPendingHashPart:
             return RegistrationBrokerResponse{RegistrationBrokerStorePath{readOptionalPath(store, source)}};
         case RegistrationBrokerOp::QueryPendingRealisation: {

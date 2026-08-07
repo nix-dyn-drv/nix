@@ -174,11 +174,23 @@ TEST_F(RegistrationBrokerProtocolTest, round_trips_every_response_type)
         EXPECT_EQ(decoded.epoch, expected.epoch);
         EXPECT_EQ(decoded.snapshotSequence, expected.snapshotSequence);
     }
-    auto expectedOutputs = RegistrationBrokerDerivationOutputs{{{"out", path("output")}}, 7, 4};
+    auto expectedOutputs =
+        RegistrationBrokerDerivationOutputs{PreparedDerivationOutputs{{"out", path("output")}}, 7, 4};
     auto decodedOutputs = roundTripResponse(10, RegistrationBrokerOp::QueryPendingDerivationOutputs, expectedOutputs);
     EXPECT_EQ(decodedOutputs.outputs, expectedOutputs.outputs);
     EXPECT_EQ(decodedOutputs.epoch, expectedOutputs.epoch);
     EXPECT_EQ(decodedOutputs.snapshotSequence, expectedOutputs.snapshotSequence);
+    auto expectedEmptyOutputs = RegistrationBrokerDerivationOutputs{PreparedDerivationOutputs{}, 7, 5};
+    auto decodedEmptyOutputs =
+        roundTripResponse(10, RegistrationBrokerOp::QueryPendingDerivationOutputs, expectedEmptyOutputs);
+    ASSERT_TRUE(decodedEmptyOutputs.outputs);
+    EXPECT_TRUE(decodedEmptyOutputs.outputs->empty());
+    auto expectedAbsentOutputs = RegistrationBrokerDerivationOutputs{std::nullopt, 7, 6};
+    auto decodedAbsentOutputs =
+        roundTripResponse(10, RegistrationBrokerOp::QueryPendingDerivationOutputs, expectedAbsentOutputs);
+    EXPECT_FALSE(decodedAbsentOutputs.outputs);
+    EXPECT_EQ(decodedAbsentOutputs.epoch, expectedAbsentOutputs.epoch);
+    EXPECT_EQ(decodedAbsentOutputs.snapshotSequence, expectedAbsentOutputs.snapshotSequence);
     EXPECT_EQ(
         *roundTripResponse(11, RegistrationBrokerOp::QueryPendingHashPart, RegistrationBrokerStorePath{path("path")})
              .path,
@@ -399,7 +411,7 @@ TEST_F(RegistrationBrokerProtocolTest, rejects_response_types_that_do_not_match_
     }
 }
 
-TEST_F(RegistrationBrokerProtocolTest, frames_use_literal_version_one_operation_numbers)
+TEST_F(RegistrationBrokerProtocolTest, frames_use_literal_version_two_operation_numbers)
 {
     for (uint64_t operation = 1; operation <= 17; ++operation) {
         StringSink encoded;
@@ -407,7 +419,7 @@ TEST_F(RegistrationBrokerProtocolTest, frames_use_literal_version_one_operation_
             encoded, {.requestId = 42, .operation = static_cast<RegistrationBrokerOp>(operation), .payload = "x"});
 
         StringSink expected;
-        expected << uint64_t{25} << uint64_t{1} << uint64_t{42} << operation;
+        expected << uint64_t{25} << uint64_t{2} << uint64_t{42} << operation;
         expected("x");
         EXPECT_EQ(encoded.s, expected.s) << "operation " << operation;
     }
@@ -423,6 +435,19 @@ TEST_F(RegistrationBrokerProtocolTest, rejects_truncated_typed_payload_and_trail
         makeRegistrationBrokerResponse(store, 2, RegistrationBrokerOp::GetStats, RegistrationBrokerStats{});
     trailingResponse.payload.push_back('x');
     EXPECT_THROW(readRegistrationBrokerResponse(store, trailingResponse), Error);
+}
+
+TEST_F(RegistrationBrokerProtocolTest, rejects_invalid_derivation_outputs_presence_byte)
+{
+    StringSink payload;
+    payload << uint64_t{0} << uint8_t{2};
+    EXPECT_THROW(
+        readRegistrationBrokerResponse(
+            store,
+            {.requestId = 1,
+             .operation = RegistrationBrokerOp::QueryPendingDerivationOutputs,
+             .payload = std::move(payload.s)}),
+        Error);
 }
 
 } // namespace
