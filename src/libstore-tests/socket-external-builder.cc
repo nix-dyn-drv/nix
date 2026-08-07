@@ -4,10 +4,14 @@
 #include "nix/util/file-system.hh"
 #include "nix/util/unix-domain-socket.hh"
 
+#include <array>
+#include <atomic>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <thread>
+#include <vector>
 
 namespace nix {
 
@@ -133,6 +137,226 @@ TEST(SocketExternalBuilder, rejectsWrongHelloProtocol)
 
     AutoCloseFD pty{open("/dev/null", O_WRONLY | O_CLOEXEC)};
     EXPECT_THROW(submitSocketExternalBuild(socketPath.path, request(43), pty.get()), PersistentBuilderProtocolError);
+    server.join();
+}
+
+TEST(SocketExternalBuilderPool, reusesOneVersion2HandshakeForTwoRequests)
+{
+    SocketPath socketPath;
+    auto listener = listenSeqPacket(socketPath.path);
+    std::atomic<unsigned> accepts{0};
+    std::thread server{[&] {
+        AutoCloseFD control{accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+        ASSERT_NE(control.get(), -1);
+        ++accepts;
+        sendPersistentBuilderMessage(
+            control.get(),
+            PersistentBuilderHello{
+                .protocol = "external-build-v2",
+                .executionModel = "threaded-submit",
+                .maxParallelRequests = 2,
+            });
+
+        std::array<AutoCloseFD, 2> lifecycles;
+        std::array<uint64_t, 2> ids;
+        for (size_t i = 0; i < 2; ++i) {
+            auto received = recvPersistentBuilderMessage(control.get());
+            ASSERT_EQ(received.descriptors.size(), 2);
+            auto * build = std::get_if<PersistentBuildRequest>(&received.message);
+            ASSERT_NE(build, nullptr);
+            ids[i] = build->requestId;
+            lifecycles[i] = std::move(received.descriptors[1]);
+            sendPersistentBuilderMessage(control.get(), PersistentBuildAccepted{.requestId = ids[i]});
+        }
+
+        sendPersistentBuilderMessage(
+            lifecycles[1].get(), PersistentBuildCompleted{.requestId = ids[1], .exitStatus = 0});
+        sendPersistentBuilderMessage(
+            lifecycles[0].get(), PersistentBuildCompleted{.requestId = ids[0], .exitStatus = 0});
+    }};
+
+    SocketExternalBuilderPool pool;
+    AutoCloseFD pty{open("/dev/null", O_WRONLY | O_CLOEXEC)};
+    auto first = request(0);
+    first.outputName.clear();
+    auto second = first;
+    auto build1 = pool.submit(socketPath.path, "external-build-v2", std::move(first), pty.get());
+    auto build2 = pool.submit(socketPath.path, "external-build-v2", std::move(second), pty.get());
+    EXPECT_EQ(finishSocketExternalBuild(std::move(build2)).exitStatus, 0);
+    EXPECT_EQ(finishSocketExternalBuild(std::move(build1)).exitStatus, 0);
+    server.join();
+
+    EXPECT_EQ(accepts, 1);
+    auto stats = pool.snapshot();
+    EXPECT_EQ(stats.connections, 1);
+    EXPECT_EQ(stats.handshakes, 1);
+    EXPECT_EQ(stats.requests, 2);
+}
+
+TEST(SocketExternalBuilderPool, rejectsASecondRequestAtAdvertisedCapacity)
+{
+    SocketPath socketPath;
+    auto listener = listenSeqPacket(socketPath.path);
+    std::atomic<bool> sawSecondRequest{false};
+    std::thread server{[&] {
+        AutoCloseFD control{accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+        ASSERT_NE(control.get(), -1);
+        sendPersistentBuilderMessage(
+            control.get(),
+            PersistentBuilderHello{
+                .protocol = "external-build-v2",
+                .executionModel = "threaded-submit",
+                .maxParallelRequests = 1,
+            });
+
+        auto received = recvPersistentBuilderMessage(control.get());
+        auto * build = std::get_if<PersistentBuildRequest>(&received.message);
+        ASSERT_NE(build, nullptr);
+        auto requestId = build->requestId;
+        auto lifecycle = std::move(received.descriptors[1]);
+        sendPersistentBuilderMessage(control.get(), PersistentBuildAccepted{.requestId = requestId});
+
+        pollfd ready{.fd = control.get(), .events = POLLIN};
+        if (poll(&ready, 1, 250) == 1) {
+            auto unexpected = recvPersistentBuilderMessage(control.get());
+            auto * second = std::get_if<PersistentBuildRequest>(&unexpected.message);
+            ASSERT_NE(second, nullptr);
+            sawSecondRequest = true;
+            sendPersistentBuilderMessage(
+                control.get(), PersistentBuilderError{.requestId = second->requestId, .message = "over capacity"});
+        }
+
+        sendPersistentBuilderMessage(
+            lifecycle.get(), PersistentBuildCompleted{.requestId = requestId, .exitStatus = 0});
+    }};
+
+    SocketExternalBuilderPool pool;
+    AutoCloseFD pty{open("/dev/null", O_WRONLY | O_CLOEXEC)};
+    auto first = request(0);
+    first.outputName.clear();
+    auto second = first;
+    auto build = pool.submit(socketPath.path, "external-build-v2", std::move(first), pty.get());
+    EXPECT_THROW(
+        pool.submit(socketPath.path, "external-build-v2", std::move(second), pty.get()),
+        PersistentBuilderProtocolError);
+    EXPECT_EQ(finishSocketExternalBuild(std::move(build)).exitStatus, 0);
+    server.join();
+
+    EXPECT_FALSE(sawSecondRequest);
+    EXPECT_EQ(pool.snapshot().requests, 1);
+}
+
+TEST(SocketExternalBuilderPool, reconnectsWithoutReplayingTheFailedRequest)
+{
+    SocketPath socketPath;
+    auto listener = listenSeqPacket(socketPath.path);
+    std::vector<uint64_t> observedRequestIds;
+    std::thread server{[&] {
+        {
+            AutoCloseFD control{accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+            ASSERT_NE(control.get(), -1);
+            sendPersistentBuilderMessage(
+                control.get(),
+                PersistentBuilderHello{
+                    .protocol = "external-build-v2",
+                    .executionModel = "threaded-submit",
+                    .maxParallelRequests = 2,
+                });
+            auto received = recvPersistentBuilderMessage(control.get());
+            auto * build = std::get_if<PersistentBuildRequest>(&received.message);
+            ASSERT_NE(build, nullptr);
+            observedRequestIds.push_back(build->requestId);
+            sendPersistentBuilderMessage(control.get(), PersistentBuildAccepted{.requestId = build->requestId});
+            sendPersistentBuilderMessage(
+                received.descriptors[1].get(),
+                PersistentBuildCompleted{.requestId = build->requestId, .exitStatus = 0});
+        }
+
+        AutoCloseFD control{accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+        ASSERT_NE(control.get(), -1);
+        sendPersistentBuilderMessage(
+            control.get(),
+            PersistentBuilderHello{
+                .protocol = "external-build-v2",
+                .executionModel = "threaded-submit",
+                .maxParallelRequests = 2,
+            });
+        auto received = recvPersistentBuilderMessage(control.get());
+        auto * build = std::get_if<PersistentBuildRequest>(&received.message);
+        ASSERT_NE(build, nullptr);
+        observedRequestIds.push_back(build->requestId);
+        sendPersistentBuilderMessage(control.get(), PersistentBuildAccepted{.requestId = build->requestId});
+        sendPersistentBuilderMessage(
+            received.descriptors[1].get(), PersistentBuildCompleted{.requestId = build->requestId, .exitStatus = 0});
+    }};
+
+    SocketExternalBuilderPool pool;
+    AutoCloseFD pty{open("/dev/null", O_WRONLY | O_CLOEXEC)};
+    auto first = request(0);
+    first.outputName.clear();
+    auto build1 = pool.submit(socketPath.path, "external-build-v2", std::move(first), pty.get());
+    EXPECT_EQ(finishSocketExternalBuild(std::move(build1)).exitStatus, 0);
+
+    auto failed = request(0);
+    failed.outputName.clear();
+    EXPECT_ANY_THROW(pool.submit(socketPath.path, "external-build-v2", std::move(failed), pty.get()));
+
+    auto third = request(0);
+    third.outputName.clear();
+    auto build3 = pool.submit(socketPath.path, "external-build-v2", std::move(third), pty.get());
+    EXPECT_EQ(finishSocketExternalBuild(std::move(build3)).exitStatus, 0);
+    server.join();
+
+    ASSERT_EQ(observedRequestIds.size(), 2);
+    EXPECT_EQ(observedRequestIds[0], 1);
+    EXPECT_EQ(observedRequestIds[1], 3);
+    EXPECT_EQ(pool.snapshot().reconnects, 1);
+}
+
+TEST(SocketExternalBuilderPool, validatesOutputModeBeforeConnecting)
+{
+    SocketExternalBuilderPool pool;
+    AutoCloseFD pty{open("/dev/null", O_WRONLY | O_CLOEXEC)};
+    auto ordinaryV1 = request(0);
+    EXPECT_THROW(
+        pool.submit("/does/not/exist.sock", "external-build-v1", std::move(ordinaryV1), pty.get()),
+        PersistentBuilderProtocolError);
+    auto invalidV2 = request(0);
+    invalidV2.outputName = "other";
+    EXPECT_THROW(
+        pool.submit("/does/not/exist.sock", "external-build-v2", std::move(invalidV2), pty.get()),
+        PersistentBuilderProtocolError);
+
+    SocketPath socketPath;
+    auto listener = listenSeqPacket(socketPath.path);
+    std::thread server{[&] {
+        AutoCloseFD control{accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+        ASSERT_NE(control.get(), -1);
+        sendPersistentBuilderMessage(
+            control.get(),
+            PersistentBuilderHello{
+                .protocol = "external-build-v2",
+                .executionModel = "threaded-submit",
+                .maxParallelRequests = 2,
+            });
+        for (size_t i = 0; i < 2; ++i) {
+            auto received = recvPersistentBuilderMessage(control.get());
+            auto * build = std::get_if<PersistentBuildRequest>(&received.message);
+            ASSERT_NE(build, nullptr);
+            sendPersistentBuilderMessage(control.get(), PersistentBuildAccepted{.requestId = build->requestId});
+            sendPersistentBuilderMessage(
+                received.descriptors[1].get(),
+                PersistentBuildCompleted{.requestId = build->requestId, .exitStatus = 0});
+        }
+    }};
+
+    auto ordinaryV2 = request(0);
+    ordinaryV2.outputName.clear();
+    auto submittedV2 = request(0);
+    auto ordinaryBuild = pool.submit(socketPath.path, "external-build-v2", std::move(ordinaryV2), pty.get());
+    auto submittedBuild = pool.submit(socketPath.path, "external-build-v2", std::move(submittedV2), pty.get());
+    EXPECT_EQ(finishSocketExternalBuild(std::move(ordinaryBuild)).exitStatus, 0);
+    EXPECT_EQ(finishSocketExternalBuild(std::move(submittedBuild)).exitStatus, 0);
     server.join();
 }
 
