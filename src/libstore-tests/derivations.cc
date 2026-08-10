@@ -387,7 +387,7 @@ TEST_F(TryResolveTest, exportReferencesGraphPlaceholderSubpath_structuredAttrs)
     };
     // env depends on structuredAttrs, so set it after construction
     drv.env = {
-        {std::string{StructuredAttrs::envVarName}, nlohmann::json(drv.structuredAttrs->structuredAttrs).dump()},
+        {std::string{StructuredAttrs::envVarName}, nlohmann::json(drv.structuredAttrs->dom()).dump()},
     };
 
     exportRefGraphSubpathTest("export-ref-subpath-sa", drv, &*drv.structuredAttrs);

@@ -16,18 +16,101 @@ struct Options;
 struct Output;
 } // namespace derivation
 
+/**
+ * The `__json` structured attributes of a derivation.
+ *
+ * The DOM is LAZY: `parse()` may keep only the raw bytes and build the
+ * `nlohmann` object on first access. That is why the object is private and every
+ * reader goes through `dom()` — a direct read of an unbuilt DOM would look like
+ * "this derivation has no structured attrs", which is a wrong build rather than
+ * an error.
+ *
+ * Why bother: reading a derivation parsed `__json` eagerly, and rewriting its
+ * placeholders round-tripped DOM -> dump -> rewrite -> parse -> DOM (the "TODO
+ * rewrite the JSON AST properly" in `derivations.cc`). Profiled on a real llc
+ * trampoline no-op, that was ~65-70% of a 13.3 s run — for derivations whose
+ * attributes nothing ever looked at.
+ */
 struct StructuredAttrs
 {
     static constexpr std::string_view envVarName{"__json"};
 
-    nlohmann::json::object_t structuredAttrs;
-
-    bool operator==(const StructuredAttrs &) const = default;
+private:
+    /**
+     * The DOM. Only valid when `materialized`; reach it via `dom()`.
+     */
+    mutable nlohmann::json::object_t domCache;
 
     /**
-     * Unconditionally parse from a JSON string. Used by `tryExtract`.
+     * False when `rawEncoded` holds bytes that have not been parsed yet.
+     */
+    mutable bool materialized = true;
+
+    /**
+     * The raw `__json` bytes, kept so `unparse()` can return them verbatim and
+     * the DOM can be built on demand. Dropped as soon as the DOM is mutated,
+     * because stale bytes must never be handed back as the current value.
+     */
+    std::optional<std::string> rawEncoded;
+
+public:
+    StructuredAttrs() = default;
+
+    /** Build directly from attributes that are already in hand (JSON drv format,
+     *  the `derivation` primop). Nothing to defer in that case. */
+    explicit StructuredAttrs(nlohmann::json::object_t dom)
+        : domCache(std::move(dom))
+    {
+    }
+
+    /**
+     * The attributes, built from the raw bytes on first access.
+     */
+    const nlohmann::json::object_t & dom() const
+    {
+        if (!materialized) {
+            domCache = nlohmann::json::parse(*rawEncoded).template get<nlohmann::json::object_t>();
+            materialized = true;
+        }
+        return domCache;
+    }
+
+    /**
+     * Mutable access. Drops the raw bytes: once the caller can change the DOM,
+     * the bytes are no longer a faithful encoding of it.
+     */
+    nlohmann::json::object_t & dom()
+    {
+        (void) const_cast<const StructuredAttrs *>(this)->dom();
+        rawEncoded.reset();
+        return domCache;
+    }
+
+    /** Compare semantics, not representation: one side may still be raw bytes. */
+    bool operator==(const StructuredAttrs & other) const
+    {
+        return dom() == other.dom();
+    }
+
+    /**
+     * Parse from a JSON string. Used by `tryExtract`.
      */
     static StructuredAttrs parse(std::string_view encoded);
+
+    /**
+     * Same, taking ownership. `tryExtract` already owns the bytes it pulled out
+     * of the env, so this avoids copying the whole `__json` blob once per
+     * derivation read — which on a trampoline workload is every drv, every
+     * resolution.
+     */
+    static StructuredAttrs parse(std::string && encoded);
+
+    /**
+     * Apply store-path rewrites. A rewrite is string substitution, so when the
+     * DOM has not been built this is done on the raw bytes and no DOM is ever
+     * built — which is what the `derivations.cc` TODO asked for.
+     */
+    void rewrite(const StringMap & rewrites);
 
     /**
      * Like `tryParse`, but removes the env var which encoded the structured

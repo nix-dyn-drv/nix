@@ -298,12 +298,8 @@ void Derivation<Inputs, Out>::applyRewrites(const StringMap & rewrites)
     }
     env = std::move(newEnv);
 
-    if (structuredAttrs) {
-        // TODO rewrite the JSON AST properly, rather than dump parse round trip.
-        auto [_, jsonS] = structuredAttrs->unparse();
-        jsonS = rewriteStrings(std::move(jsonS), rewrites);
-        structuredAttrs = StructuredAttrs::parse(jsonS);
-    }
+    if (structuredAttrs)
+        structuredAttrs->rewrite(rewrites);
 }
 
 Full unresolve(const Basic & drv)

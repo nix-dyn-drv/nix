@@ -166,7 +166,7 @@ void adl_serializer<nix::derivation::Derivation<Inputs>>::to_json(
     res["env"] = d.env;
 
     if (d.structuredAttrs)
-        res["structuredAttrs"] = d.structuredAttrs->structuredAttrs;
+        res["structuredAttrs"] = d.structuredAttrs->dom();
 }
 
 template<typename Inputs>
@@ -281,7 +281,7 @@ nix::derivation::Derivation<Inputs> adl_serializer<nix::derivation::Derivation<I
             }(),
         .structuredAttrs = [&]() -> std::optional<StructuredAttrs> {
             if (auto structuredAttrs = get(json, "structuredAttrs"))
-                return StructuredAttrs{*structuredAttrs};
+                return StructuredAttrs{structuredAttrs->get<nlohmann::json::object_t>()};
             return std::nullopt;
         }(),
         .name = getString(valueAt(json, "name")),

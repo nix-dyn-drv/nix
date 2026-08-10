@@ -1637,7 +1637,7 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
                     if (i->name == state.s.structuredAttrs)
                         continue;
 
-                    jsonObject->structuredAttrs.emplace(key, printValueAsJSON(state, true, *i->value, pos, context));
+                    jsonObject->dom().emplace(key, printValueAsJSON(state, true, *i->value, pos, context));
 
                     switch (i->name.getId()) {
                     case EvalState::s.builder.getId():
