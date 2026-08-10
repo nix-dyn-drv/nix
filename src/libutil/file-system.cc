@@ -1,4 +1,5 @@
 #include "nix/util/file-system.hh"
+#include "nix/util/deferred-delete.hh"
 #include "nix/util/file-path.hh"
 #include "nix/util/file-path-impl.hh"
 #include "nix/util/signals.hh"
@@ -419,7 +420,14 @@ void AutoDelete::deletePath()
 {
     if (del) {
         if (recursive)
-            nix::deletePath(_path);
+            /* Every recursive AutoDelete routes through here under
+               NIX_PROTO_DEFER_RM=1 (no-op otherwise). Deliberately broad: the profile
+               says the hot recursive delete is an `AutoDelete::~AutoDelete` inside
+               `unprepareBuild`, but static reading could not identify WHICH one --
+               `moveOutputToTempDir`'s temp dir is only reached for CAFixed/Impure
+               outputs and ours are CAFloating. Covering them all, with a count of how
+               often it fires, answers that empirically instead. */
+            deferredDeletePath(_path);
         else
             std::filesystem::remove(_path);
         cancel();
