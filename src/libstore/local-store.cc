@@ -1,4 +1,5 @@
 #include "nix/store/local-store.hh"
+#include "nix/store/proto-counters.hh"
 #include "nix/store/build.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/path-references.hh"
@@ -1059,6 +1060,21 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
         auto command = PreparedRegistrationCommand{preparePathRegistrationGroup(infos, time(nullptr))};
         try {
             commitPreparedRegistrationCommands(std::span{&command, 1});
+            /* HACKY EXPERIMENT (NIX_PROTO_SEED_VALID=1): pre-seed the READ cache from
+               the WRITE path. The validity misses on this workload are 100% COLD --
+               `valid_uncached` was bit-identical across a 16x cache-size change -- so
+               no read-side cache can ever help: there are no re-asks to hit. But the
+               writer KNOWS these paths just became valid, so inserting them here turns
+               a later first-ask into a hit. This is the in-process version of the
+               "writer-populated oracle" the registration broker would provide, tested
+               without any IPC. */
+            if (pathInfoCache && getEnv("NIX_PROTO_SEED_VALID") == "1") {
+                auto cache(pathInfoCache->lock());
+                for (auto & [_, info] : infos) {
+                    cache->upsert(info.path, PathInfoCacheValue{.value = std::make_shared<const ValidPathInfo>(info)});
+                    NIX_PROTO_COUNT(seededOnWrite);
+                }
+            }
             return;
         } catch (StalePreparedRegistration &) {
         }
@@ -1174,6 +1190,13 @@ void LocalStore::applyPreparedPathRegistrationGroup(State & state, const Prepare
 
 void LocalStore::commitPreparedRegistrationCommands(std::span<const PreparedRegistrationCommand> commands)
 {
+    /* The WRITE side. Chromium registers ~45,417 paths in 300 s (151/s), which is
+       far too slow for batched SQLite inserts and close to fsync-bound throughput --
+       and `fsync-metadata` defaults to TRUE, so each commit flushes the db. Timed
+       here because every READ-side operation instrumented so far sums to ~1% of
+       wall. */
+    NIX_PROTO_COUNT(registerCalls);
+    ProtoTimeScope protoTimeRegister(ProtoCounters::get().registerNs);
     retrySQLite<void>([&]() { commitPreparedRegistrationCommandsOnce(commands); });
 }
 

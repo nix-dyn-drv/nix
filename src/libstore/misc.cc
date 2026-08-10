@@ -1,4 +1,5 @@
 #include "nix/store/derivations.hh"
+#include "nix/store/proto-counters.hh"
 #include "nix/store/outputs-query.hh"
 #include "nix/store/parsed-derivations.hh"
 #include "nix/store/derivation/full-inputs.hh"
@@ -357,6 +358,7 @@ StorePaths Store::topoSortPaths(const StorePathSet & paths)
 
 OutputPathMap resolveDerivedPath(Store & store, const DerivedPath::Built & bfd, Store * evalStore_)
 {
+    NIX_PROTO_COUNT(resolveBuilt);
     auto drvPath = resolveDerivedPath(store, *bfd.drvPath, evalStore_);
 
     auto outputsOpt_ = deepQueryPartialDerivationOutputMap(store, drvPath, evalStore_);
@@ -400,6 +402,7 @@ StorePath resolveDerivedPath(Store & store, const SingleDerivedPath & req, Store
         overloaded{
             [&](const SingleDerivedPath::Opaque & bo) { return bo.path; },
             [&](const SingleDerivedPath::Built & bfd) {
+                NIX_PROTO_COUNT(resolveSingleBuilt);
                 auto drvPath = resolveDerivedPath(store, *bfd.drvPath, evalStore_);
                 auto outPath = deepQueryPartialDerivationOutput(store, drvPath, bfd.output, evalStore_);
                 if (!outPath)

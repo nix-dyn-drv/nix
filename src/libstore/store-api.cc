@@ -8,6 +8,7 @@
 #include "nix/store/derivations.hh"
 #include "nix/store/derivation/aterm.hh"
 #include "nix/store/store-api.hh"
+#include "nix/store/proto-counters.hh"
 #include "nix/store/build.hh"
 #include "nix/store/store-open.hh"
 #include "nix/store/outputs-query.hh"
@@ -540,11 +541,21 @@ StorePathSet Store::querySubstitutablePaths(const StorePathSet & paths)
 
 bool Store::isValidPath(const StorePath & storePath)
 {
+    NIX_PROTO_COUNT(validAsk);
     if (pathInfoCache) {
         auto res = pathInfoCache->lock()->get(storePath);
         if (res && res->isKnownNow(settings.getNarInfoDiskCacheSettings()))
             return res->didExist();
     }
+    /* Past the pathInfo cache: this call will reach the disk cache or the store
+       itself. Counted separately because "asked a lot" and "hit the DB a lot" imply
+       different fixes (a memo vs. cache sizing / accumulated state). */
+    NIX_PROTO_COUNT(validUncached);
+    /* Timed to separate the two fixes: ~1.15M lookups at CONSTANT cost argues for
+       batching them, whereas cost that GROWS with store size argues for a
+       writer-populated oracle or a different backend. Counts alone can't tell them
+       apart — they are flat per edge either way. */
+    ProtoTimeScope protoTimeMiss(ProtoCounters::get().validUncachedNs);
 
     if (diskCache) {
         auto res = diskCache->lookupNarInfo(
