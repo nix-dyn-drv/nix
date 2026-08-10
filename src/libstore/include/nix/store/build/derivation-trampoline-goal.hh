@@ -121,7 +121,16 @@ private:
     BuildMode buildMode;
 
     Co init();
-    Co haveDerivation(StorePath drvPath, Derivation drv);
+
+    /**
+     * Takes the derivation as a shared `ref` rather than by value: the body's
+     * last act is to hand it to one `DerivationGoal` per wanted output, which
+     * already wanted a `ref<const Derivation>`. Threading the pointer through
+     * lets the caller supply a memoised derivation (`readDerivationCached`),
+     * eliding both the re-parse and a deep copy of a potentially ~1800-input
+     * derivation per goal.
+     */
+    Co haveDerivation(StorePath drvPath, ref<const Derivation> drv);
 
     /**
      * Shared between both constructors

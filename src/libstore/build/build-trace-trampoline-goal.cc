@@ -80,12 +80,17 @@ Goal::Co BuildTraceTrampolineGoal::init()
      */
     std::optional<bool> drvIsResolved;
 
-    std::optional<Derivation> drvOpt;
+    /* Memoised and shared rather than a copy: everything below only reads it
+       (`outputsAndOptPaths`, an input scan), and one goal exists per
+       (drvPath, outputName) — so a derivation with N wanted outputs was
+       previously parsed and deep-copied N times. `derivation-cache-size = 0`
+       bypasses the memo. */
+    std::shared_ptr<const Derivation> drvOpt;
 
     if (worker.evalStore.isValidPath(id2.drvPath)) {
-        drvOpt = worker.evalStore.readDerivation(id2.drvPath);
+        drvOpt = worker.evalStore.readDerivationCached(id2.drvPath);
     } else if (worker.store.isValidPath(id2.drvPath)) {
-        drvOpt = worker.store.readDerivation(id2.drvPath);
+        drvOpt = worker.store.readDerivationCached(id2.drvPath);
     }
 
     /* If we have the derivation, and the derivation has statically-known output paths */

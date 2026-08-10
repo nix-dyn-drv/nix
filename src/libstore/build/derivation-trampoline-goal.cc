@@ -26,7 +26,10 @@ DerivationTrampolineGoal::DerivationTrampolineGoal(
     const Derivation & drv,
     Worker & worker,
     BuildMode buildMode)
-    : Goal(worker, haveDerivation(drvPath, drv))
+    /* Copies, as the by-value parameter did before: this overload's caller owns
+       a `const Derivation &` we have no claim on. Callers holding a shared
+       derivation should prefer the memoised path in `init()`. */
+    : Goal(worker, haveDerivation(drvPath, make_ref<const Derivation>(drv)))
     , drvReq(makeConstantStorePathRef(drvPath))
     , wantedOutputs(wantedOutputs)
     , buildMode(buildMode)
@@ -156,17 +159,24 @@ Goal::Co DerivationTrampolineGoal::init()
 
          - Dynamic derivations are built, and so are found in the main store.
      */
-    auto drv = [&] {
+    auto drv = [&]() -> ref<const Derivation> {
         for (auto * drvStore : {&worker.evalStore, &worker.store})
             if (drvStore->isValidPath(drvPath))
-                return drvStore->readDerivation(drvPath);
-        assert(false);
+                /* Memoised: one trampoline goal exists per (drvPath, output
+                   spec), so the same derivation is read once per output spec
+                   requested of it. `derivation-cache-size = 0` bypasses. */
+                return ref<const Derivation>(drvStore->readDerivationCached(drvPath));
+        /* `assert(false)` here would fall off the end of a non-void lambda
+           under NDEBUG. The loop just established validity in neither store,
+           which is only reachable if the path vanished under us. */
+        throw Error(
+            "derivation '%s' is no longer valid in either store", worker.store.printStorePath(drvPath));
     }();
 
     co_return haveDerivation(std::move(drvPath), std::move(drv));
 }
 
-Goal::Co DerivationTrampolineGoal::haveDerivation(StorePath drvPath, Derivation drv)
+Goal::Co DerivationTrampolineGoal::haveDerivation(StorePath drvPath, ref<const Derivation> drv)
 {
     trace("have derivation, will kick off derivations goals per wanted output");
 
@@ -175,7 +185,7 @@ Goal::Co DerivationTrampolineGoal::haveDerivation(StorePath drvPath, Derivation 
             [&](const OutputsSpec::Names & names) -> OutputsSpec::Names { return names; },
             [&](const OutputsSpec::All &) -> OutputsSpec::Names {
                 StringSet outputs;
-                for (auto & [outputName, _] : drv.outputs)
+                for (auto & [outputName, _] : drv->outputs)
                     outputs.insert(outputName);
                 return outputs;
             },
@@ -189,7 +199,8 @@ Goal::Co DerivationTrampolineGoal::haveDerivation(StorePath drvPath, Derivation 
 
     /* Build this step! */
 
-    auto sharedDrv = make_ref<const Derivation>(std::move(drv));
+    /* Already shared — the caller either memoised it or wrapped its own copy. */
+    auto & sharedDrv = drv;
 
     for (auto & output : resolvedWantedOutputs) {
         auto g = upcast_goal(worker.makeDerivationGoal(drvPath, sharedDrv, output, buildMode, false));
