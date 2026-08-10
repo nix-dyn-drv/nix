@@ -435,6 +435,26 @@ public:
        exercised it. Graduating any of those needs a trampoline-path
        measurement first. */
 
+    Setting<int> derivationCacheSize{
+        this,
+        8192,
+        "derivation-cache-size",
+        R"(
+          Size, in entries, of the in-memory cache of parsed derivations. Set to
+          `0` to disable it — which is the switch to use when measuring
+          derivation reading or parsing itself, since with the cache on most of
+          that work does not happen.
+
+          A derivation in a store is immutable, so its path uniquely determines
+          its content and the cache never needs invalidating within a process.
+
+          Without it, every reference to a derivation re-opens, re-reads and
+          re-parses the file. Resolving one `builtins.outputOf` graph of 1,776
+          edges over 17 derivations was measured issuing 1,792 `.drv` opens —
+          105 reads of each file — because every edge resolves through its
+          chunk's derivation.
+        )"};
+
     Setting<bool> coalesceOutputRegistration{
         this,
         true,

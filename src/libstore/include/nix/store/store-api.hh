@@ -451,6 +451,14 @@ protected:
     // bits of `Store`.
     std::shared_ptr<SharedSync<LRUCache<StorePath, PathInfoCacheValue>>> pathInfoCache;
 
+    /**
+     * Parsed derivations, keyed by their path. Needs no invalidation: a
+     * derivation in a store is immutable. `nullptr` when
+     * `derivation-cache-size` is 0, which is the switch to use when measuring
+     * derivation parsing itself.
+     */
+    std::shared_ptr<SharedSync<LRUCache<StorePath, std::shared_ptr<const Derivation>>>> drvCache;
+
     std::shared_ptr<NarInfoDiskCache> diskCache;
 
     Store(const Store::Config & config);
@@ -910,6 +918,17 @@ public:
      * Read a derivation (which must already be valid).
      */
     virtual Derivation readDerivation(const StorePath & drvPath);
+
+    /**
+     * `readDerivation`, memoised (see `derivation-cache-size`). Returns a shared
+     * pointer so a caller that only wants one field does not copy the whole
+     * derivation — `EvalState::mkSingleDerivedPathStringRaw` reads a derivation
+     * per `outputOf` reference purely to look up one output path.
+     *
+     * NOT virtual, and it dispatches through the virtual `readDerivation`, so
+     * stores that override that (e.g. `DummyStore`) keep their behaviour.
+     */
+    std::shared_ptr<const Derivation> readDerivationCached(const StorePath & drvPath);
 
     /**
      * Read a derivation from a potentially invalid path.

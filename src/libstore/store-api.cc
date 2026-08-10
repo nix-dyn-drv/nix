@@ -418,6 +418,10 @@ Store::Store(const Store::Config & config)
           config.pathInfoCacheSize
               ? std::make_shared<decltype(pathInfoCache)::element_type>((size_t) config.pathInfoCacheSize)
               : nullptr)
+    , drvCache(
+          settings.derivationCacheSize
+              ? std::make_shared<decltype(drvCache)::element_type>((size_t) settings.derivationCacheSize)
+              : nullptr)
 {
     assertLibStoreInitialized();
 }
@@ -1255,7 +1259,22 @@ std::optional<StorePath> Store::getBuildDerivationPath(const StorePath & path)
 
 Derivation Store::readDerivation(const StorePath & drvPath)
 {
+    NIX_PROTO_COUNT(readDrv);
     return readDerivationCommon(*this, drvPath, true);
+}
+
+std::shared_ptr<const Derivation> Store::readDerivationCached(const StorePath & drvPath)
+{
+    if (drvCache) {
+        if (auto cached = drvCache->lock()->get(drvPath)) { NIX_PROTO_COUNT(readDrvCacheHit);
+            return *cached; }
+    }
+    /* Dispatches through the virtual, so a store that overrides
+       `readDerivation` (e.g. `DummyStore`) keeps its behaviour. */
+    auto drv = std::make_shared<const Derivation>(readDerivation(drvPath));
+    if (drvCache)
+        drvCache->lock()->upsert(drvPath, drv);
+    return drv;
 }
 
 Derivation Store::readInvalidDerivation(const StorePath & drvPath)
