@@ -4,6 +4,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#ifdef __linux__
+#  include <atomic>
+#  include <fcntl.h>
+#  include <sched.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
+
 namespace nix {
 
 /* ----------------------------------------------------------------------------
@@ -92,6 +100,68 @@ TEST(runProgram2, leakedFDsAreClosed)
             fmt("%d,%d", readSide.get(), writeSide.get()),
         }},
     }));
+}
+
+#endif
+
+#ifdef __linux__
+
+/* ----------------------------------------------------------------------------
+ * startProcessSharedVM
+ * --------------------------------------------------------------------------*/
+
+/* The point of this call is that the child shares the caller's address space and the
+   caller stays suspended until the child execs or exits. Both halves are observable, and
+   both are load-bearing: the shared address space is how the child hands results back,
+   and the suspension is what makes freeing the clone stack sound. */
+TEST(startProcessSharedVM, callerIsSuspendedAndAddressSpaceIsShared)
+{
+    std::atomic<int> handoff{0};
+
+    Pid pid(startProcessSharedVM(
+        [&]() -> int {
+            handoff.store(0x5eed, std::memory_order_relaxed);
+            return 0;
+        },
+        CLONE_VM | CLONE_VFORK));
+
+    /* No wait() yet. Under CLONE_VFORK the child has already run to completion by the
+       time clone() returns, and under CLONE_VM its store landed in *our* memory. */
+    EXPECT_EQ(handoff.load(std::memory_order_relaxed), 0x5eed);
+
+    EXPECT_TRUE(statusOk(pid.wait()));
+}
+
+TEST(startProcessSharedVM, returnValueBecomesExitStatus)
+{
+    Pid pid(startProcessSharedVM([]() -> int { return 42; }, CLONE_VM | CLONE_VFORK));
+
+    int status = pid.wait();
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 42);
+}
+
+/* The child of a CLONE_VM clone exists to exec, so exercise that rather than only the
+   return path --- exec is where a shared address space stops being shared. */
+TEST(startProcessSharedVM, execWorks)
+{
+    auto self = getSelfExe();
+    ASSERT_TRUE(self);
+    auto path = self->string();
+
+    Pid pid(startProcessSharedVM(
+        [&]() -> int {
+            /* Keep the child's "hello" out of the test log. Raw syscalls only: we are in
+               the parent's address space with its other threads running. */
+            int devNull = open("/dev/null", O_WRONLY);
+            if (devNull >= 0)
+                dup2(devNull, STDOUT_FILENO);
+            execl(path.c_str(), path.c_str(), "__util_test_spawn_trivial", nullptr);
+            return 127;
+        },
+        CLONE_VM | CLONE_VFORK));
+
+    EXPECT_TRUE(statusOk(pid.wait()));
 }
 
 #endif

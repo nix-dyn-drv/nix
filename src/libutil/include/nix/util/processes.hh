@@ -99,12 +99,57 @@ struct ProcessOptions
     bool runExitHandlers = false;
     /**
      * use clone() with the specified flags (Linux only)
+     *
+     * `CLONE_VM` is rejected here: `startProcess` wraps `processMain` in a handler that
+     * allocates, assigns the global `logger`, and writes to `std::cerr`, none of which
+     * is sound when the child shares the parent's address space. Use
+     * `startProcessSharedVM` for that.
      */
     int cloneFlags = 0;
 };
 
 #ifndef _WIN32
 pid_t startProcess(fun<void()> processMain, const ProcessOptions & options = ProcessOptions());
+#endif
+
+#ifdef __linux__
+/**
+ * Clone a child that shares the parent's address space, for the sole purpose of
+ * `exec`ing something. `cloneFlags` must contain both `CLONE_VM` and `CLONE_VFORK`.
+ *
+ * This exists because `fork()` copies page tables, which on a daemon with a large heap
+ * costs time proportional to that heap --- per build. `CLONE_VM` skips the copy;
+ * `CLONE_VFORK` is what makes it usable, by suspending the calling thread until the
+ * child `exec`s or `_exit`s. That is also what makes the clone stack safe to free here:
+ * once `clone()` returns, the child provably no longer uses it.
+ *
+ * `processMain` runs in a *radically* constrained environment and must be treated as
+ * signal-handler-grade code:
+ *
+ *   - **No allocation.** The heap is the parent's live heap, and the parent's other
+ *     threads keep running. `malloc` can deadlock on a lock one of them holds; unlike
+ *     `fork()` there is no private copy to fall back on. A build using the
+ *     `recursive-nix` or `builder-rpc-v0` feature guarantees such threads exist.
+ *   - **No exceptions**, for the same reason --- throwing allocates. Report failures by
+ *     `write(2)`ing a fixed-size record to a pre-arranged fd and returning non-zero.
+ *   - **Credentials via raw syscalls only.** glibc wraps `setuid`/`setgid`/`setgroups`
+ *     to broadcast the change across all threads (POSIX per-process credentials vs
+ *     Linux per-thread, see `nptl(7)`), which would reach into the parent.
+ *   - **`errno` is shared with the calling thread.** There is no `CLONE_SETTLS`, so the
+ *     child inherits the caller's TLS block. The caller is suspended and cannot observe
+ *     a torn value, but must not rely on `errno` surviving across this call.
+ *   - Signal handlers and dispositions are shared; the fd table is shared only if the
+ *     caller passes `CLONE_FILES`.
+ *
+ * `SIGCHLD` is added to `cloneFlags` so the child can be `wait`ed for normally.
+ *
+ * The clone stack gets a `PROT_NONE` guard page below it: the stack lives in the
+ * parent's address space, so an overflow would otherwise corrupt the parent's heap
+ * silently instead of faulting.
+ *
+ * @return the child pid; the child's return value becomes its exit status.
+ */
+pid_t startProcessSharedVM(fun<int()> processMain, int cloneFlags);
 #endif
 
 /**

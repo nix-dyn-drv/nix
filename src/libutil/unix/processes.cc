@@ -224,6 +224,18 @@ static int childEntry(void * arg)
     fun();
     return 1;
 }
+
+/**
+ * Entry point for `startProcessSharedVM`. Deliberately *not* `childEntry`: there is no
+ * wrapper, because everything the wrapper does --- assigning the global `logger`,
+ * catching and formatting exceptions onto `std::cerr`, possibly running the parent's
+ * `atexit` handlers --- either allocates or mutates state the parent still owns and is
+ * about to resume using.
+ */
+static int execOnlyChildEntry(void * arg)
+{
+    return (*reinterpret_cast<fun<int()> *>(arg))();
+}
 #endif
 
 pid_t startProcess(fun<void()> processMain, const ProcessOptions & options)
@@ -259,7 +271,11 @@ pid_t startProcess(fun<void()> processMain, const ProcessOptions & options)
 
     if (options.cloneFlags) {
 #ifdef __linux__
-        // Not supported, since then we don't know when to free the stack.
+        /* Not supported here on two counts. The stack lifetime is unknowable without
+           CLONE_VFORK, and `wrapper` above is not sound in a shared address space --- it
+           allocates, reassigns the global `logger`, and streams to `std::cerr`. Callers
+           that want a shared address space must use `startProcessSharedVM`, which pairs
+           CLONE_VM with CLONE_VFORK and runs no wrapper at all. */
         assert(!(options.cloneFlags & CLONE_VM));
 
         size_t stackSize = 1 * 1024 * 1024;
@@ -282,6 +298,43 @@ pid_t startProcess(fun<void()> processMain, const ProcessOptions & options)
 
     return pid;
 }
+
+#ifdef __linux__
+
+pid_t startProcessSharedVM(fun<int()> processMain, int cloneFlags)
+{
+    /* CLONE_VM is sound only when paired with CLONE_VFORK: the calling thread is
+       suspended until the child execs or exits, so by the time clone() returns the child
+       provably no longer uses the stack, and freeing it here is correct. Without VFORK we
+       genuinely cannot know when to free it --- which is what the assert in
+       `startProcess` protects. */
+    assert(cloneFlags & CLONE_VM);
+    assert(cloneFlags & CLONE_VFORK);
+
+    auto pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    size_t stackSize = 1 * 1024 * 1024;
+    size_t mapSize = stackSize + pageSize;
+
+    /* Map the whole region unreadable first, then re-enable everything above the first
+       page. That page is the guard: this stack lives in the *parent's* address space, so
+       an overflow without it would quietly scribble on the parent's heap. */
+    auto base = static_cast<char *>(mmap(0, mapSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0));
+    if (base == MAP_FAILED)
+        throw SysError("allocating stack");
+
+    Finally freeStack([&] { munmap(base, mapSize); });
+
+    if (mprotect(base + pageSize, stackSize, PROT_READ | PROT_WRITE) == -1)
+        throw SysError("protecting stack guard page");
+
+    pid_t pid = clone(execOnlyChildEntry, base + mapSize, cloneFlags | SIGCHLD, &processMain);
+    if (pid == -1)
+        throw SysError("unable to clone");
+
+    return pid;
+}
+
+#endif
 
 std::string runProgram(std::filesystem::path program, bool lookupPath, const OsStrings & args, bool isInteractive)
 {
