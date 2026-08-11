@@ -147,6 +147,15 @@ class View
         return std::string_view{reinterpret_cast<const char *>(data + begin), len};
     }
 
+    /** A slot's bytes as a C string, checking that the writer's terminator is present. */
+    const char * terminated(Slot slot) const
+    {
+        auto withNul = range(slot.offset, static_cast<size_t>(slot.len) + 1);
+        if (!withNul || withNul->back() != '\0')
+            return nullptr;
+        return withNul->data();
+    }
+
 public:
 
     View() = default;
@@ -189,6 +198,23 @@ public:
         return range(slot.offset, slot.len);
     }
 
+    /**
+     * A string field as a NUL-terminated C string, pointing into the arena --- which is
+     * what lets the helper pass `argv`/`envp` to `execve` without copying anything.
+     *
+     * nullptr if the field is unset, or if the terminator the writer appends is not
+     * where it should be: a corrupted arena must not hand out an unterminated string for
+     * `execve` to run off the end of.
+     *
+     * A value with an embedded NUL will be truncated at it by `execve`. That is a
+     * property of `execve`, not of this encoding --- `getString` returns the full bytes.
+     */
+    const char * getCString(Field field) const
+    {
+        auto slot = slots()[static_cast<uint32_t>(field)];
+        return terminated(slot);
+    }
+
     /** An integer field, or nullopt if unset or malformed. */
     std::optional<uint64_t> getU64(Field field) const
     {
@@ -224,8 +250,10 @@ public:
             return count == 0;
         }
 
-        /** Element `i`, or nullopt if the arena's internal offsets are inconsistent. */
-        std::optional<std::string_view> operator[](uint32_t i) const
+    private:
+
+        /** Element `i`'s slot, or nullopt if the arena's internal offsets don't hold up. */
+        std::optional<Slot> slotAt(uint32_t i) const
         {
             if (i >= count)
                 return std::nullopt;
@@ -237,7 +265,27 @@ public:
                 return std::nullopt;
             Slot slot;
             std::memcpy(&slot, raw->data(), sizeof(slot));
-            return owner->range(slot.offset, slot.len);
+            return slot;
+        }
+
+    public:
+
+        /** Element `i`, or nullopt if the arena's internal offsets are inconsistent. */
+        std::optional<std::string_view> operator[](uint32_t i) const
+        {
+            auto slot = slotAt(i);
+            if (!slot)
+                return std::nullopt;
+            return owner->range(slot->offset, slot->len);
+        }
+
+        /** Element `i` as a C string pointing into the arena. See `View::getCString`. */
+        const char * cstr(uint32_t i) const
+        {
+            auto slot = slotAt(i);
+            if (!slot)
+                return nullptr;
+            return owner->terminated(*slot);
         }
     };
 
@@ -282,6 +330,20 @@ class Writer
         return offset;
     }
 
+    /**
+     * Append a string with a trailing NUL that is *not* counted in its length.
+     *
+     * That one byte is what lets `getCString` hand the arena's own memory straight to
+     * `execve`, instead of the helper copying every argument and environment entry out
+     * just to terminate it. `string_view` results are unaffected by it.
+     */
+    uint32_t appendString(std::string_view value)
+    {
+        auto offset = append(value.data(), value.size());
+        blob.push_back(std::byte{0});
+        return offset;
+    }
+
     void setSlot(Field field, uint32_t offset, size_t len)
     {
         slotTable[static_cast<uint32_t>(field)] = Slot{offset, static_cast<uint32_t>(len)};
@@ -291,7 +353,7 @@ public:
 
     void setString(Field field, std::string_view value)
     {
-        setSlot(field, append(value.data(), value.size()), value.size());
+        setSlot(field, appendString(value), value.size());
     }
 
     void setU64(Field field, uint64_t value)
@@ -314,7 +376,7 @@ public:
         uint32_t i = 0;
         for (const auto & value : values) {
             std::string_view sv{value};
-            Slot slot{append(sv.data(), sv.size()), static_cast<uint32_t>(sv.size())};
+            Slot slot{appendString(sv), static_cast<uint32_t>(sv.size())};
             std::memcpy(blob.data() + entries + i * sizeof(Slot), &slot, sizeof(slot));
             ++i;
         }

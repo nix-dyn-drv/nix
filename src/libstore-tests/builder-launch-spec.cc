@@ -78,6 +78,47 @@ TEST(BuilderLaunchSpec, handlesEmbeddedNulsAndEmptyElements)
     EXPECT_FALSE(env[3].has_value());
 }
 
+/* The helper hands argv and envp straight to execve out of the mapping, so the writer's
+   trailing NUL has to actually be there --- and a corrupted arena must not produce a
+   pointer that execve then reads off the end of. */
+TEST(BuilderLaunchSpec, cStringsPointIntoTheArenaAndAreTerminated)
+{
+    Writer writer;
+    writer.setString(Field::Builder, "/bin/true");
+    writer.setStringList(Field::Args, std::vector<std::string>{"true", "--version"});
+
+    auto arena = writer.finish();
+    auto view = View::adopt(arena.data(), arena.size());
+    ASSERT_TRUE(view);
+
+    const char * builder = view->getCString(Field::Builder);
+    ASSERT_NE(builder, nullptr);
+    EXPECT_STREQ(builder, "/bin/true");
+    EXPECT_GE(reinterpret_cast<const std::byte *>(builder), arena.data());
+    EXPECT_LT(reinterpret_cast<const std::byte *>(builder), arena.data() + arena.size());
+
+    auto args = view->getStringList(Field::Args);
+    ASSERT_EQ(args.size(), 2u);
+    EXPECT_STREQ(args.cstr(0), "true");
+    EXPECT_STREQ(args.cstr(1), "--version");
+    EXPECT_EQ(args.cstr(2), nullptr);
+
+    EXPECT_EQ(view->getCString(Field::Chdir), nullptr) << "unset must not be an empty C string";
+
+    /* Overwrite the terminator: the length still looks fine, so only the explicit check
+       stands between this and an unterminated execve argument. */
+    auto copy = arena;
+    Slot slot;
+    std::memcpy(
+        &slot, copy.data() + sizeof(Header) + sizeof(Slot) * static_cast<uint32_t>(Field::Builder), sizeof(slot));
+    copy[sizeof(Header) + sizeof(Slot) * fieldCount + slot.offset + slot.len] = std::byte{'x'};
+
+    auto corrupted = View::adopt(copy.data(), copy.size());
+    ASSERT_TRUE(corrupted);
+    EXPECT_EQ(corrupted->getString(Field::Builder), "/bin/true") << "the bytes are still there";
+    EXPECT_EQ(corrupted->getCString(Field::Builder), nullptr) << "but it is no longer a C string";
+}
+
 TEST(BuilderLaunchSpec, laterSetWins)
 {
     Writer writer;

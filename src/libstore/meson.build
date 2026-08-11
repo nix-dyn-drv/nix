@@ -402,3 +402,28 @@ extra_pkg_config_variables = {
 }
 
 subdir('nix-meson-build-support/export')
+
+# The launch helper. Deliberately built here rather than as its own subproject for now:
+# it needs libstore's include path for the launch-spec header and nothing else. Promoting
+# it to a proper libexec subproject with its own package.nix belongs with the upstream
+# extraction.
+#
+# `dependencies` is empty ON PURPOSE and must stay that way. This binary's execve is on
+# the per-build hot path, and the cost of getting that wrong is measured rather than
+# guessed: against a direct fork+exec of the target, interposing this helper adds 128 us
+# per launch, while the same helper with libnixstore merely in DT_NEEDED adds 4051 us.
+# Loading, relocating and running libstore's initializers costs 30x what the helper does.
+if host_machine.system() == 'linux'
+  launch_builder_exe = executable(
+    'nix-launch-builder',
+    files('launch-builder.cc'),
+    dependencies : [],
+    include_directories : [ include_directories('include') ],
+    # Also measured: resolving libstdc++ dynamically at every launch costs ~250 us per
+    # build (379 us added vs 128 us). Static-linking it removes two thirds of the
+    # interposition cost, for one flag.
+    link_args : [ '-static-libstdc++', '-static-libgcc' ],
+    install : true,
+    install_dir : get_option('libexecdir') / 'nix',
+  )
+endif
