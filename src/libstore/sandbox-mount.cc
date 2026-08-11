@@ -73,13 +73,13 @@ Error bindByFd(int sourceFd, int destFd, const char * path)
             ::close(treeFd);
             if (rc == -1) {
                 errno = saved;
-                return fail("bind mount failed", path);
+                return fail("bind mount to %s failed", path);
             }
             return {};
         }
 
         if (errno != ENOSYS)
-            return fail("opening bind mount source", path);
+            return fail("opening bind mount source %s", path);
 
         openTreeUnsupported = true;
     }
@@ -89,7 +89,7 @@ Error bindByFd(int sourceFd, int destFd, const char * path)
     ::snprintf(destProc, sizeof(destProc), "/proc/self/fd/%d", destFd);
 
     if (::mount(sourceProc, destProc, "", MS_BIND | MS_REC, nullptr) == -1)
-        return fail("bind mount failed", path);
+        return fail("bind mount to %s failed", path);
 
     return {};
 }
@@ -134,7 +134,7 @@ Walk createDirsAndOpen(int rootFd, const char * path, size_t len)
             if (nested == 0) {
                 if (ownedFd >= 0)
                     ::close(ownedFd);
-                walk.error = Error{"sandbox path escapes the chroot", 0, path};
+                walk.error = Error{"sandbox path %s escapes the chroot", 0, path};
                 return walk;
             }
             --nested;
@@ -144,7 +144,7 @@ Walk createDirsAndOpen(int rootFd, const char * path, size_t len)
         if (componentLen >= NAME_MAX) {
             if (ownedFd >= 0)
                 ::close(ownedFd);
-            walk.error = Error{"sandbox path component is too long", ENAMETOOLONG, path};
+            walk.error = Error{"sandbox path component is too long: %s", ENAMETOOLONG, path};
             return walk;
         }
 
@@ -157,7 +157,7 @@ Walk createDirsAndOpen(int rootFd, const char * path, size_t len)
             if (errno != ENOENT) {
                 if (ownedFd >= 0)
                     ::close(ownedFd);
-                walk.error = fail("creating directory component in the sandbox path", path);
+                walk.error = fail("creating directory component in the sandbox path %s", path);
                 return walk;
             }
 
@@ -166,7 +166,7 @@ Walk createDirsAndOpen(int rootFd, const char * path, size_t len)
             if (::mkdirat(parentFd, component, 0777) == -1) {
                 if (ownedFd >= 0)
                     ::close(ownedFd);
-                walk.error = fail("creating directory component in the sandbox path", path);
+                walk.error = fail("creating directory component in the sandbox path %s", path);
                 return walk;
             }
 
@@ -174,7 +174,7 @@ Walk createDirsAndOpen(int rootFd, const char * path, size_t len)
             if (next == -1) {
                 if (ownedFd >= 0)
                     ::close(ownedFd);
-                walk.error = fail("creating directory component in the sandbox path", path);
+                walk.error = fail("creating directory component in the sandbox path %s", path);
                 return walk;
             }
         }
@@ -207,7 +207,7 @@ Error bindPath(int chrootRootDirFd, const char * source, const char * target, bo
     size_t targetLen = std::strlen(target);
 
     if (targetLen == 0 || target[0] == '/')
-        return Error{"invalid path to bind mount in the chroot", 0, target};
+        return Error{"invalid path to bind mount in the chroot: %s", 0, target};
 
     size_t base = basenameOffset(target, targetLen);
     const char * filename = target + base;
@@ -215,18 +215,18 @@ Error bindPath(int chrootRootDirFd, const char * source, const char * target, bo
 
     /* Would never come from a dependency's path, but extra-sandbox-paths is user input. */
     if ((filenameLen == 1 && filename[0] == '.') || (filenameLen == 2 && filename[0] == '.' && filename[1] == '.'))
-        return Error{"sandbox path to bind mount in the chroot has an invalid filename", 0, target};
+        return Error{"sandbox path to bind mount in the chroot has an invalid filename: %s", 0, target};
 
     int sourceFd = ::open(source, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (sourceFd == -1) {
         if (optional && (errno == ENOENT || errno == ENOTDIR))
             return {};
-        return fail("getting attributes of path", source);
+        return fail("getting attributes of path %s", source);
     }
 
     struct stat st;
     if (::fstat(sourceFd, &st) == -1) {
-        Error e = fail("getting attributes of path", source);
+        Error e = fail("getting attributes of path %s", source);
         ::close(sourceFd);
         return e;
     }
@@ -239,7 +239,7 @@ Error bindPath(int chrootRootDirFd, const char * source, const char * target, bo
             result = walk.error;
         else if (walk.isRoot || walk.fd < 0)
             /* The target must be a fresh directory, never the chroot root itself. */
-            result = Error{"sandbox path escapes the chroot", 0, target};
+            result = Error{"sandbox path %s escapes the chroot", 0, target};
         else
             result = bindByFd(sourceFd, walk.fd, target);
 
@@ -252,7 +252,7 @@ Error bindPath(int chrootRootDirFd, const char * source, const char * target, bo
         char linkTarget[PATH_MAX];
         ssize_t n = ::readlinkat(sourceFd, "", linkTarget, sizeof(linkTarget) - 1);
         if (n == -1)
-            result = fail("reading symlink", source);
+            result = fail("reading symlink %s", source);
         else {
             linkTarget[n] = '\0';
 
@@ -262,13 +262,13 @@ Error bindPath(int chrootRootDirFd, const char * source, const char * target, bo
             if (walk.error)
                 result = walk.error;
             else if (::symlinkat(linkTarget, parentFd, filename) == -1)
-                result = fail("creating symlink", target);
+                result = fail("creating symlink %s", target);
             else {
                 /* Carry the source's timestamps over, so the sandbox is not a source of
                    non-determinism for builders that look at them. */
                 const struct timespec times[2] = {st.st_atim, st.st_mtim};
                 if (::utimensat(parentFd, filename, times, AT_SYMLINK_NOFOLLOW) == -1)
-                    result = fail("changing write time of", target);
+                    result = fail("changing write time of %s", target);
             }
 
             if (walk.fd >= 0)
@@ -286,7 +286,7 @@ Error bindPath(int chrootRootDirFd, const char * source, const char * target, bo
                follow a link, but it states the intent. */
             int destFd = ::openat(parentFd, filename, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0666);
             if (destFd == -1)
-                result = fail("creating regular file", target);
+                result = fail("creating regular file %s", target);
             else {
                 result = bindByFd(sourceFd, destFd, target);
                 ::close(destFd);

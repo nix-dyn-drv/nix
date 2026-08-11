@@ -18,8 +18,9 @@ namespace nix::sandboxMount {
    fails, or is meant to fail, before any mount is attempted --- which is exactly where a
    path-traversal bug would live.
 
-   This is a second implementation of libstore's `doBind`, so these cases are chosen to
-   pin the properties that make the original safe rather than to cover its lines. */
+   libstore's `doBind` now delegates here too, so these cover the ordinary sandboxed
+   build path as well as the helper's. They pin the properties that keep it safe rather
+   than its lines. */
 
 namespace {
 
@@ -69,16 +70,18 @@ TEST(SandboxMount, refusesToClimbAboveTheChrootRoot)
     TempDir root;
     ASSERT_GE(root.fd, 0);
 
-    auto err = bindPath(root.fd, "/etc/hosts", "../escaped", false);
-    ASSERT_TRUE(err);
-    EXPECT_STREQ(err.what, "sandbox path escapes the chroot");
+    /* `what` is a printf format taking the path, so match on the wording rather than
+       the whole string --- the format's shape is libstore's business, the refusal is
+       ours. */
+    auto escaped = [](const Error & e) {
+        return e && std::strstr(e.what, "escapes the chroot") != nullptr;
+    };
 
-    err = bindPath(root.fd, "/etc/hosts", "a/../../escaped", false);
-    ASSERT_TRUE(err);
-    EXPECT_STREQ(err.what, "sandbox path escapes the chroot");
+    EXPECT_TRUE(escaped(bindPath(root.fd, "/etc/hosts", "../escaped", false)));
+    EXPECT_TRUE(escaped(bindPath(root.fd, "/etc/hosts", "a/../../escaped", false)));
 
     /* Balanced `..` stays inside and must NOT be refused, or legitimate paths break. */
-    err = bindPath(root.fd, "/nonexistent-source-xyz", "a/b/../c/file", true);
+    auto err = bindPath(root.fd, "/nonexistent-source-xyz", "a/b/../c/file", true);
     EXPECT_FALSE(err) << "a balanced .. is legal; this should skip on the missing source";
     struct stat st;
     EXPECT_EQ(::fstatat(root.fd, "a", &st, 0), 0) << "and the walk should not have run yet";

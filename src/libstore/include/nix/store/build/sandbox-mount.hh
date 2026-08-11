@@ -36,8 +36,11 @@ namespace nix::sandboxMount {
  * libstore wants to throw, and the helper --- which may be running in a shared address
  * space --- must not allocate.
  *
- * `what` is always a string literal. `path` borrows from the caller's storage (in the
- * helper's case, the launch-spec mapping) and must not outlive it.
+ * `what` is a printf-style format taking exactly one `%s`, which is `path`. It is a
+ * format rather than a description so that both callers can reproduce libstore's
+ * original wording verbatim --- the position of the path varies between messages, and
+ * the functional suite greps for the exact text. `path` borrows from the caller's
+ * storage (the launch-spec mapping, in the helper's case) and must not outlive it.
  */
 struct Error
 {

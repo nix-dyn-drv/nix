@@ -571,11 +571,13 @@ int main(int argc, char ** argv)
                    operator sees when a sandbox path is wrong, and the functional suite
                    greps for the exact wording. Moving the code must not change the
                    diagnostic. */
-                char detail[PATH_MAX + 256];
-                ::snprintf(
-                    detail, sizeof(detail), "error: %s '%s'", setupErrorWhat,
-                    setupErrorPath ? setupErrorPath : "(unknown)");
-                fail(detail, exitSetupFailed);
+                char message[PATH_MAX + 256];
+                char quoted[PATH_MAX + 4];
+                ::snprintf(quoted, sizeof(quoted), "'%s'", setupErrorPath ? setupErrorPath : "unknown");
+                char format[256];
+                ::snprintf(format, sizeof(format), "error: %s", setupErrorWhat);
+                ::snprintf(message, sizeof(message), format, quoted);
+                fail(message, exitSetupFailed);
             }
             fail("cannot set up the sandbox", exitSetupFailed);
         }
