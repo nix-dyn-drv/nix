@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/types.h>
+
 namespace nix::launchSpec {
 
 /* ----------------------------------------------------------------------------
@@ -117,6 +119,45 @@ TEST(BuilderLaunchSpec, cStringsPointIntoTheArenaAndAreTerminated)
     ASSERT_TRUE(corrupted);
     EXPECT_EQ(corrupted->getString(Field::Builder), "/bin/true") << "the bytes are still there";
     EXPECT_EQ(corrupted->getCString(Field::Builder), nullptr) << "but it is no longer a C string";
+}
+
+/* Integer lists ride on the string-list encoding, so they inherit its bounds checking --
+   and depend on it tolerating the embedded NULs that raw integers are full of. */
+TEST(BuilderLaunchSpec, u64ListsRoundTrip)
+{
+    Writer writer;
+    writer.setU64List(Field::SupplementaryGids, std::vector<gid_t>{30000, 0, 65534});
+    writer.setU64List(Field::KeepFds, std::vector<int>{});
+
+    auto arena = writer.finish();
+    auto view = View::adopt(arena.data(), arena.size());
+    ASSERT_TRUE(view);
+
+    auto gids = view->getU64List(Field::SupplementaryGids);
+    ASSERT_EQ(gids.size(), 3u);
+    EXPECT_EQ(gids[0], 30000u);
+    EXPECT_EQ(gids[1], 0u) << "a zero gid is a value, not an absence";
+    EXPECT_EQ(gids[2], 65534u);
+    EXPECT_FALSE(gids[3].has_value());
+
+    EXPECT_TRUE(view->getU64List(Field::KeepFds).empty());
+    EXPECT_TRUE(view->getU64List(Field::Args).empty()) << "unset reads as empty";
+}
+
+/* A field written as one kind and read as another must fail closed rather than return
+   garbage: the wire format is untyped, so the accessor is the only type check there is. */
+TEST(BuilderLaunchSpec, wrongAccessorKindFailsClosed)
+{
+    Writer writer;
+    writer.setString(Field::Builder, "/bin/true");
+    writer.setU64(Field::Umask, 0022);
+
+    auto arena = writer.finish();
+    auto view = View::adopt(arena.data(), arena.size());
+    ASSERT_TRUE(view);
+
+    EXPECT_FALSE(view->getU64(Field::Builder).has_value()) << "a 9-byte string is not a u64";
+    EXPECT_TRUE(view->getU64List(Field::Umask).empty());
 }
 
 TEST(BuilderLaunchSpec, laterSetWins)

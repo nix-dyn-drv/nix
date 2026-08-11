@@ -69,6 +69,12 @@ enum class Field : uint32_t {
     Chdir,       ///< string: cwd, as seen after any chroot
     SyncReadFd,  ///< u64: fd to read the parent's go-ahead byte from, before any mount
     HandshakeFd, ///< u64: fd to report setup success or failure on
+    Umask,       ///< u64: umask to set before exec
+    Uid,         ///< u64: setuid target; absent means leave credentials alone
+    Gid,         ///< u64: setgid target, required whenever Uid is present
+    SupplementaryGids, ///< u64 list: passed to setgroups before dropping privilege
+    KeepFds,           ///< u64 list: fds to spare when closing inherited descriptors
+    DisableCoreDumps,  ///< u64: nonzero to set RLIMIT_CORE to 0
 
     Count, ///< not a field
 };
@@ -78,7 +84,7 @@ inline constexpr uint32_t fieldCount = static_cast<uint32_t>(Field::Count);
 /** "NIXLNCH" plus a NUL, little-endian. */
 inline constexpr uint64_t magic = 0x00'48'43'4e'4c'58'49'4eULL;
 
-inline constexpr uint32_t formatVersion = 1;
+inline constexpr uint32_t formatVersion = 2;
 
 /** Slot offset meaning "this field was never set", distinct from "set to empty". */
 inline constexpr uint32_t absent = 0xffffffffu;
@@ -289,6 +295,48 @@ public:
         }
     };
 
+    /**
+     * A list of integers, encoded as a string list of raw 8-byte values.
+     *
+     * Reusing the string-list encoding rather than adding a second container shape keeps
+     * one bounds-checked path instead of two --- and the string list already tolerates
+     * embedded NULs, which raw integers are full of.
+     */
+    class U64List
+    {
+        friend class View;
+        StringList bytes;
+
+    public:
+
+        uint32_t size() const
+        {
+            return bytes.size();
+        }
+
+        bool empty() const
+        {
+            return bytes.empty();
+        }
+
+        std::optional<uint64_t> operator[](uint32_t i) const
+        {
+            auto raw = bytes[i];
+            if (!raw || raw->size() != sizeof(uint64_t))
+                return std::nullopt;
+            uint64_t value;
+            std::memcpy(&value, raw->data(), sizeof(value));
+            return value;
+        }
+    };
+
+    U64List getU64List(Field field) const
+    {
+        U64List list;
+        list.bytes = getStringList(field);
+        return list;
+    }
+
     StringList getStringList(Field field) const
     {
         StringList list;
@@ -384,6 +432,19 @@ public:
         setSlot(field, base, blob.size() - base);
     }
 
+    /** See `View::U64List` for why this rides on the string-list encoding. */
+    template<typename Ints>
+    void setU64List(Field field, const Ints & values)
+    {
+        std::vector<std::string> packed;
+        packed.reserve(std::size(values));
+        for (auto value : values) {
+            uint64_t wide = static_cast<uint64_t>(value);
+            packed.emplace_back(reinterpret_cast<const char *>(&wide), sizeof(wide));
+        }
+        setStringList(field, packed);
+    }
+
     /** Serialise to a contiguous arena. `View::adopt` reads exactly this. */
     std::vector<std::byte> finish() const
     {
@@ -423,27 +484,27 @@ public:
  */
 inline int toSealedMemfd(const std::vector<std::byte> & arena)
 {
-    int fd = memfd_create("nix-launch-spec", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    int fd = ::memfd_create("nix-launch-spec", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd == -1)
         return -1;
 
     size_t written = 0;
     while (written < arena.size()) {
-        ssize_t n = write(fd, arena.data() + written, arena.size() - written);
+        ssize_t n = ::write(fd, arena.data() + written, arena.size() - written);
         if (n == -1) {
             if (errno == EINTR)
                 continue;
             int saved = errno;
-            close(fd);
+            ::close(fd);
             errno = saved;
             return -1;
         }
         written += static_cast<size_t>(n);
     }
 
-    if (fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == -1) {
+    if (::fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == -1) {
         int saved = errno;
-        close(fd);
+        ::close(fd);
         errno = saved;
         return -1;
     }
@@ -477,7 +538,7 @@ public:
     ~Mapping()
     {
         if (addr)
-            munmap(addr, len);
+            ::munmap(addr, len);
     }
 
     /** Map and validate. On failure the result is `!valid()`, with `errno` set if the
@@ -486,17 +547,17 @@ public:
     {
         Mapping mapping;
 
-        off_t size = lseek(fd, 0, SEEK_END);
+        off_t size = ::lseek(fd, 0, SEEK_END);
         if (size <= 0)
             return mapping;
 
-        void * addr = mmap(nullptr, static_cast<size_t>(size), PROT_READ, MAP_PRIVATE, fd, 0);
+        void * addr = ::mmap(nullptr, static_cast<size_t>(size), PROT_READ, MAP_PRIVATE, fd, 0);
         if (addr == MAP_FAILED)
             return mapping;
 
         auto view = View::adopt(addr, static_cast<size_t>(size));
         if (!view) {
-            munmap(addr, static_cast<size_t>(size));
+            ::munmap(addr, static_cast<size_t>(size));
             errno = EINVAL;
             return mapping;
         }

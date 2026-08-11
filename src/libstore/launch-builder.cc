@@ -30,9 +30,19 @@
  *
  * ## Current scope
  *
- * Exec only: map the spec, chdir, exec. The sandbox setup --- mounts, `pivot_root`,
- * seccomp, credentials, and the rendezvous with the parent that recursive-nix depends on
- * --- lands here in a later step.
+ * The tail of what `runChild` used to do: chdir, close inherited descriptors, core-dump
+ * and umask limits, drop to the build user, report setup success, exec.
+ *
+ * Not here, and deliberately: `NO_NEW_PRIVS`, seccomp, landlock and personality all
+ * **survive `execve`**, so they can stay on the pre-exec side indefinitely. That is worth
+ * knowing --- it means the spec never has to carry a BPF program or a landlock ruleset,
+ * and the sandbox's most security-critical setup keeps running from code that already
+ * works. Mounts and `pivot_root` do not survive in the same sense and land here later,
+ * along with the rendezvous that recursive-nix depends on.
+ *
+ * Note that credentials go through ordinary glibc here. The raw-syscall rule applies to
+ * the clone child, which shares the daemon's address space; this process does not --- it
+ * is single-threaded with an address space of its own.
  */
 
 #include "nix/store/build/builder-launch-spec.hh"
@@ -43,6 +53,13 @@
 #include <string>
 #include <vector>
 
+#include <dirent.h>
+#include <grp.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 namespace {
@@ -81,6 +98,110 @@ constexpr int exitBadSpec = 125;
 constexpr int exitSetupFailed = 126;
 constexpr int exitExecFailed = 127;
 
+/**
+ * Close every inherited descriptor except the ones the spec names and the standard three.
+ *
+ * A leaked descriptor is not untidiness, it is a channel out of the sandbox, so this
+ * enumerates what is actually open rather than guessing at a range. Post-`exec` the
+ * whitelist is genuinely small, which is why this direction is easier here than it was
+ * in the forked child.
+ */
+bool closeInheritedFds(const View & spec)
+{
+    auto keep = spec.getU64List(Field::KeepFds);
+
+    DIR * dir = opendir("/proc/self/fd");
+    if (!dir)
+        return false;
+
+    int dirFd = dirfd(dir);
+
+    /* Collect first, close after: closing while iterating invalidates the directory
+       stream we are iterating. */
+    int victims[256];
+    size_t count = 0;
+
+    while (auto * entry = readdir(dir)) {
+        if (entry->d_name[0] == '.')
+            continue;
+
+        errno = 0;
+        char * end = nullptr;
+        long fd = std::strtol(entry->d_name, &end, 10);
+        if (errno || !end || *end || fd <= STDERR_FILENO || fd == dirFd)
+            continue;
+
+        bool spare = false;
+        for (uint32_t i = 0; i < keep.size(); ++i)
+            if (keep[i] == static_cast<uint64_t>(fd))
+                spare = true;
+        if (spare)
+            continue;
+
+        if (count < sizeof(victims) / sizeof(victims[0]))
+            victims[count++] = static_cast<int>(fd);
+    }
+
+    closedir(dir);
+
+    for (size_t i = 0; i < count; ++i)
+        close(victims[i]);
+
+    return true;
+}
+
+/**
+ * Drop to the build user, preserving the parent-death signal across it.
+ *
+ * `setuid` clears `PDEATHSIG`, and without restoring it a killed daemon leaves runaway
+ * builders behind. The `getppid` check either side closes the race where the parent dies
+ * in between: this mirrors `preserveDeathSignal` in libstore, which cannot be called from
+ * here.
+ */
+bool dropPrivileges(const View & spec)
+{
+    auto uid = spec.getU64(Field::Uid);
+    if (!uid)
+        return true;
+
+    auto gid = spec.getU64(Field::Gid);
+    if (!gid)
+        return false;
+
+    pid_t parentPid = getppid();
+
+    int oldDeathSignal = 0;
+    if (prctl(PR_GET_PDEATHSIG, &oldDeathSignal) == -1)
+        return false;
+
+    auto supplementary = spec.getU64List(Field::SupplementaryGids);
+    std::vector<gid_t> gids;
+    gids.reserve(supplementary.size());
+    for (uint32_t i = 0; i < supplementary.size(); ++i) {
+        auto value = supplementary[i];
+        if (!value)
+            return false;
+        gids.push_back(static_cast<gid_t>(*value));
+    }
+
+    if (setgroups(gids.size(), gids.data()) == -1)
+        return false;
+    if (setgid(static_cast<gid_t>(*gid)) == -1)
+        return false;
+    if (setuid(static_cast<uid_t>(*uid)) == -1)
+        return false;
+
+    if (prctl(PR_SET_PDEATHSIG, oldDeathSignal) == -1)
+        return false;
+
+    /* Reparented while we were dropping privilege: the daemon is gone and nothing will
+       ever reap us. */
+    if (oldDeathSignal && getppid() != parentPid)
+        raise(oldDeathSignal);
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char ** argv)
@@ -110,6 +231,24 @@ int main(int argc, char ** argv)
             fail("cannot change directory", exitSetupFailed);
     }
 
+    errno = 0;
+    if (!closeInheritedFds(spec))
+        fail("cannot close inherited file descriptors", exitSetupFailed);
+
+    if (spec.getU64(Field::DisableCoreDumps).value_or(0)) {
+        struct rlimit limit = {0, RLIM_INFINITY};
+        setrlimit(RLIMIT_CORE, &limit);
+    }
+
+    /* The builder must inherit a predictable umask, and it must not be group-writable:
+       registerOutputs rejects group-writable outputs as defence in depth. */
+    if (auto mask = spec.getU64(Field::Umask))
+        umask(static_cast<mode_t>(*mask));
+
+    errno = 0;
+    if (!dropPrivileges(spec))
+        fail("cannot drop privileges", exitSetupFailed);
+
     /* argv and envp point straight into the mapping --- the arena NUL-terminates its
        strings precisely so that no copying is needed here. The pointer vectors
        themselves are the only allocation, and they die with the execve. */
@@ -135,6 +274,15 @@ int main(int argc, char ** argv)
        used to pass. */
     if (args.size() < 2)
         fail("launch spec has no argv", exitBadSpec);
+
+    /* Tell the parent the build environment is up. It reads this off the builder's
+       stderr, so it has to go out before the exec and after everything that can still
+       fail --- a "\2" followed by a failure would be a lie. */
+    if (auto handshakeFd = spec.getU64(Field::HandshakeFd)) {
+        const char ok[] = "\2\n";
+        if (write(static_cast<int>(*handshakeFd), ok, sizeof(ok) - 1) != sizeof(ok) - 1)
+            fail("cannot report setup success", exitSetupFailed);
+    }
 
     errno = 0;
     execve(builder, args.data(), env.data());

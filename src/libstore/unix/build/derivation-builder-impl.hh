@@ -313,6 +313,16 @@ protected:
      */
     virtual void startChild();
 
+#ifdef __linux__
+    /**
+     * Serialise everything `nix-launch-builder` needs into a sealed `memfd`.
+     *
+     * Only used on the `NIX_PROTO_LIBEXEC_LAUNCH` path. Runs in the parent, before any
+     * clone, so it may allocate freely.
+     */
+    AutoCloseFD makeLaunchSpec();
+#endif
+
 #if NIX_WITH_AWS_AUTH
     /**
      * Pre-resolve AWS credentials for S3 URLs in builtin:fetchurl.

@@ -240,6 +240,9 @@ if host_machine.system() != 'windows'
   configdata_priv.set_quoted('NIX_CONF_DIR', sysconfdir / 'nix')
 endif
 
+# Where nix-launch-builder is installed, for the libexec launch path.
+configdata_priv.set_quoted('NIX_LIBEXEC_DIR', libexecdir)
+
 lsof = find_program('lsof', required : false)
 configdata_priv.set_quoted(
   'LSOF',
@@ -424,6 +427,8 @@ if host_machine.system() == 'linux'
     # interposition cost, for one flag.
     link_args : [ '-static-libstdc++', '-static-libgcc' ],
     install : true,
-    install_dir : get_option('libexecdir') / 'nix',
+    # Same variable NIX_LIBEXEC_DIR is derived from, so where it installs and where
+    # libstore looks for it cannot drift apart.
+    install_dir : libexecdir / 'nix',
   )
 endif

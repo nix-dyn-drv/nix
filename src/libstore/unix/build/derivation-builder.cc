@@ -1,4 +1,5 @@
 #include "nix/store/build/derivation-builder.hh"
+#include "nix/store/build/builder-launch-spec.hh"
 #include "nix/util/configuration.hh"
 #include "nix/util/file-system-at.hh"
 #include "nix/util/file-system.hh"
@@ -790,6 +791,61 @@ std::optional<AwsCredentials> DerivationBuilderImpl::preResolveAwsCredentials()
 }
 #endif
 
+#ifdef __linux__
+
+/**
+ * Where `nix-launch-builder` lives. The env override exists because the test and
+ * benchmark rigs run straight out of the build tree, which is never installed.
+ */
+static std::filesystem::path launchBuilderPath()
+{
+    if (auto override_ = getEnv("NIX_PROTO_LAUNCH_BUILDER"))
+        return *override_;
+    return std::filesystem::path{NIX_LIBEXEC_DIR} / "nix" / "nix-launch-builder";
+}
+
+AutoCloseFD DerivationBuilderImpl::makeLaunchSpec()
+{
+    using namespace launchSpec;
+
+    Writer spec;
+
+    spec.setString(Field::Builder, drv.builder);
+
+    Strings args{std::string(baseNameOf(drv.builder))};
+    for (auto & i : drv.args)
+        args.push_back(rewriteStrings(i, inputRewrites));
+    spec.setStringList(Field::Args, args);
+
+    Strings envStrs;
+    for (auto & i : env)
+        envStrs.push_back(rewriteStrings(i.first + "=" + i.second, inputRewrites));
+    spec.setStringList(Field::Env, envStrs);
+
+    spec.setString(Field::Chdir, tmpDirInSandbox().native());
+    spec.setU64(Field::Umask, 0022);
+    spec.setU64(Field::DisableCoreDumps, 1);
+    spec.setU64(Field::HandshakeFd, STDERR_FILENO);
+
+    /* Credentials cross now rather than with the rest of the sandbox work: byte identity
+       can pass while semantics differ, and a launch path that silently skipped setUser
+       would run builders as root on a root daemon. */
+    if (buildUser) {
+        spec.setU64(Field::Uid, buildUser->getUID());
+        spec.setU64(Field::Gid, buildUser->getGID());
+        spec.setU64List(Field::SupplementaryGids, buildUser->getSupplementaryGIDs());
+    }
+
+    auto arena = spec.finish();
+    AutoCloseFD fd{toSealedMemfd(arena)};
+    if (!fd)
+        throw SysError("creating the builder launch spec");
+
+    return fd;
+}
+
+#endif
+
 void DerivationBuilderImpl::startChild()
 {
     RunChildArgs args{
@@ -797,6 +853,36 @@ void DerivationBuilderImpl::startChild()
         .awsCredentials = preResolveAwsCredentials(),
 #endif
     };
+
+#ifdef __linux__
+    /* Builtin builders run inside nix by definition, so they can never be exec'd. */
+    if (getEnv("NIX_PROTO_LIBEXEC_LAUNCH") == "1" && !drv.isBuiltin()) {
+        auto specFd = makeLaunchSpec();
+        auto helper = launchBuilderPath();
+
+        pid = startProcess([&]() {
+            openSlave();
+
+            /* Everything up to here stays on this side of the exec deliberately.
+               NO_NEW_PRIVS, seccomp, landlock and personality all survive execve, so
+               moving them would buy nothing and would mean shipping a BPF program
+               through the spec. */
+            commonChildInit();
+            enterChroot();
+
+            /* memfd_create sets CLOEXEC; this is the one fd we mean to keep. */
+            if (fcntl(specFd.get(), F_SETFD, 0) == -1)
+                throw SysError("clearing close-on-exec on the launch spec");
+
+            auto fdArg = fmt("%d", specFd.get());
+            execl(helper.c_str(), "nix-launch-builder", fdArg.c_str(), nullptr);
+
+            throw SysError("executing %s", PathFmt(helper));
+        });
+
+        return;
+    }
+#endif
 
     pid = startProcess([this, args = std::move(args)]() {
         openSlave();
