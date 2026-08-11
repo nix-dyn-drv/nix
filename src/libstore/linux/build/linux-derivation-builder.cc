@@ -595,9 +595,33 @@ void ChrootLinuxDerivationBuilder::startChild()
             pid_t child;
 
             if (useHelper) {
-                child = startProcess(
-                    [&]() {
-                        commonChildInit();
+                /* The builder is launched with CLONE_VM, which skips the page-table copy
+                   that makes process creation scale with the daemon's heap.
+                   CLONE_VFORK is what makes that safe: this process is suspended until
+                   the child execs, so the clone stack is provably unused by the time
+                   startProcessSharedVM returns.
+
+                   Note whose address space is being shared. We are already a fork of the
+                   daemon --- single-threaded, and about to be suspended --- so the child
+                   shares *this* process, not the daemon. The "no allocation" rule that
+                   applies when sharing with a live multi-threaded daemon therefore does
+                   not apply here, and ordinary code below is sound. Removing the outer
+                   fork as well is a separate step, and that one does have to obey it.
+
+                   This still halves the copying: the daemon's address space is currently
+                   duplicated twice per build, once for this fork and once for the clone
+                   below. */
+                bool sharedVmLaunch = getEnv("NIX_PROTO_VFORK_LAUNCH") == "1";
+
+                auto childMain = [&]() -> int {
+                    if (sharedVmLaunch) {
+                        /* startProcess's wrapper normally does this; there is no wrapper
+                           on the shared-VM path. Without it a killed daemon leaves
+                           runaway builders. */
+                        if (prctl(PR_SET_PDEATHSIG, SIGKILL) == -1)
+                            throw SysError("setting death signal");
+                    }
+                    commonChildInit();
 
                         /* Seccomp, NO_NEW_PRIVS, landlock and personality all survive
                            execve, so they stay here rather than crossing the spec --- the
@@ -621,12 +645,29 @@ void ChrootLinuxDerivationBuilder::startChild()
                         /* Last, because it drops this process's effective set. */
                         raiseAmbientCaps();
 
-                        auto fdArg = fmt("%d", specFd.get());
-                        execl(helperPath.c_str(), "nix-launch-builder", fdArg.c_str(), nullptr);
+                    auto fdArg = fmt("%d", specFd.get());
+                    execl(helperPath.c_str(), "nix-launch-builder", fdArg.c_str(), nullptr);
 
-                        throw SysError("executing %s", PathFmt(helperPath));
-                    },
-                    options);
+                    throw SysError("executing %s", PathFmt(helperPath));
+                };
+
+                if (sharedVmLaunch)
+                    child = startProcessSharedVM(
+                        [&]() -> int {
+                            /* No wrapper here, so exceptions have to be caught before
+                               they reach the clone entry point and terminate. This
+                               reproduces what startProcess's wrapper does: report the
+                               exception on stderr, where the parent reads it. */
+                            try {
+                                childMain();
+                            } catch (...) {
+                                handleChildException(true);
+                            }
+                            _exit(1);
+                        },
+                        options.cloneFlags | CLONE_VM | CLONE_VFORK);
+                else
+                    child = startProcess([&]() { childMain(); }, options);
             } else
                 child = startProcess([this, args = std::move(args)]() { runChild(std::move(args)); }, options);
 
