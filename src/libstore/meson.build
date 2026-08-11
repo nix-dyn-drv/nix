@@ -326,6 +326,7 @@ sources = files(
   'posix-fs-canonicalise.cc',
   'profiles.cc',
   'realisation.cc',
+  'sandbox-mount.cc',
   'references.cc',
   'register-library-versions.cc',
   'registration-broker-protocol.cc',
@@ -419,7 +420,7 @@ subdir('nix-meson-build-support/export')
 if host_machine.system() == 'linux'
   launch_builder_exe = executable(
     'nix-launch-builder',
-    files('launch-builder.cc'),
+    files('launch-builder.cc', 'sandbox-mount.cc'),
     dependencies : [],
     include_directories : [ include_directories('include') ],
     # Also measured: resolving libstdc++ dynamically at every launch costs ~250 us per

@@ -34,11 +34,32 @@
  * and umask limits, drop to the build user, report setup success, exec.
  *
  * Not here, and deliberately: `NO_NEW_PRIVS`, seccomp, landlock and personality all
- * **survive `execve`**, so they can stay on the pre-exec side indefinitely. That is worth
- * knowing --- it means the spec never has to carry a BPF program or a landlock ruleset,
- * and the sandbox's most security-critical setup keeps running from code that already
- * works. Mounts and `pivot_root` do not survive in the same sense and land here later,
- * along with the rendezvous that recursive-nix depends on.
+ * **survive `execve`**, so they stay on the pre-exec side. That means the spec never has
+ * to carry a BPF program or a landlock ruleset, and the sandbox's most security-critical
+ * setup keeps running from code that already works. Mounts and `pivot_root` do not
+ * survive in the same sense and land here later, along with the rendezvous that
+ * recursive-nix depends on.
+ *
+ * ## If the sandbox policy ever needs to change, extend this program
+ *
+ * That split is not permanent, and the direction it moves in is one-way: **into here**.
+ *
+ * Personality and `NO_NEW_PRIVS` are free to sit on either side; they are inherited and
+ * sticky, and nothing the setup does depends on them.
+ *
+ * seccomp and landlock are not. A filter installed before the exec applies to *this
+ * program too*, and the only reason that works today is that nix's current filter is
+ * permissive enough to allow `mount`, `pivot_root` and `setuid`. That is a property of
+ * the present policy, not a guarantee. Any policy that tightens --- a stricter default, a
+ * per-derivation filter, a landlock ruleset that does not already allow the setup's own
+ * filesystem access --- must be installed *here*, as the last action before `execve`,
+ * because a pre-exec install would forbid the very work that has to happen in between.
+ *
+ * When that day comes, do **not** reach for libseccomp: linking it here reopens the cost
+ * that `dependencies : []` exists to prevent. Compile the filter in the daemon with
+ * `seccomp_export_bpf` and carry the program through the spec as opaque bytes, then
+ * install it with `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)`. The arena already
+ * carries arbitrary bytes, embedded NULs and all.
  *
  * Note that credentials go through ordinary glibc here. The raw-syscall rule applies to
  * the clone child, which shares the daemon's address space; this process does not --- it
