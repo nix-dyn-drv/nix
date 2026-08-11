@@ -60,10 +60,15 @@ realStoreQuery() {
 nixClosure=$(realStoreQuery "$sysNixRoot")
 if [[ -z $nixClosure ]]; then skipTest "cannot enumerate the system nix closure"; fi
 
-# The builder's shell has to be in there too, and its closure is not part of nix's.
-realShell=$(readlink -f "${BASH:-$SHELL}")
-shellClosure=$(realStoreQuery "$realShell")
-sandboxPaths="$nixClosure $shellClosure"
+# Everything the builder needs on top of nix: its shell and its PATH. Read them out of
+# the generated config.nix rather than guessing from $SHELL, which is the *test's* shell
+# and not necessarily the one mkDerivation uses.
+configNix=$_NIX_TEST_BUILD_DIR/config.nix
+builderShell=$(sed -n 's/^  shell = "\(.*\)";$/\1/p' "$configNix")
+builderPath=$(sed -n 's/^  path = "\(.*\)";$/\1/p' "$configNix")
+if [[ -z $builderShell || -z $builderPath ]]; then skipTest "cannot read shell/path from config.nix"; fi
+
+sandboxPaths="$nixClosure $(realStoreQuery "$builderShell") $(realStoreQuery "$builderPath")"
 
 NIX_BIN_DIR=$(dirname "$sysNix") \
   nix --extra-experimental-features 'nix-command recursive-nix' \

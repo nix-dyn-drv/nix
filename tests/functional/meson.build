@@ -157,6 +157,7 @@ suites = [
       'read-only-store.sh',
       'readfile-context.sh',
       'recursive.sh',
+      'recursive-sandbox.sh',
       'referrers.sh',
       'remote-store.sh',
       'repair.sh',
