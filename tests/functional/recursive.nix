@@ -39,6 +39,13 @@ mkDerivation rec {
     nix $opts path-info $foobar
     nix $opts build $foobar
 
+    # Realising it above made the daemon bind-mount it into this sandbox, through
+    # addDependency() and the mount namespace it captured before we pivoted. Read the
+    # contents, do not merely name them: `path-info` and `ln -s` both succeed on a path
+    # that never became visible in here, so without this the test passes whether or not
+    # the bind landed on the right side of pivot_root.
+    [[ "$(cat $foobar)" = foobar ]]
+
     # Add it to our closure.
     ln -s $foobar $out/foobar
 
