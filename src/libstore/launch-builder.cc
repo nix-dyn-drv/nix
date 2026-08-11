@@ -67,14 +67,24 @@
  */
 
 #include "nix/store/build/builder-launch-spec.hh"
+#include "nix/store/build/sandbox-mount.hh"
 
 #include <cerrno>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include <dirent.h>
+#include <limits.h>
+#include <net/if.h>
+#include <sched.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <sys/syscall.h>
 #include <grp.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -96,8 +106,13 @@ using namespace nix::launchSpec;
  */
 [[noreturn]] void fail(const char * what, int status)
 {
-    const char prefix[] = "nix-launch-builder: ";
-    (void) !write(STDERR_FILENO, prefix, sizeof(prefix) - 1);
+    /* Messages that already carry their own "error:" prefix are libstore-shaped
+       diagnostics being reproduced verbatim; everything else is a launcher problem and
+       says so. */
+    if (std::strncmp(what, "error:", 6) != 0) {
+        const char prefix[] = "nix-launch-builder: ";
+        (void) !write(STDERR_FILENO, prefix, sizeof(prefix) - 1);
+    }
     (void) !write(STDERR_FILENO, what, std::strlen(what));
 
     if (errno) {
@@ -172,6 +187,46 @@ bool closeInheritedFds(const View & spec)
 }
 
 /**
+ * Surrender every capability, including the ambient set, before the builder runs.
+ *
+ * **This is not tidying up, it is the sandbox.** The daemon raises the full ambient set
+ * so that `CAP_SYS_ADMIN` survives the `execve` into this program --- without it the
+ * mounts below fail with EPERM. But ambient capabilities are inherited across `execve`
+ * *and* survive `setuid` whenever neither the old nor the new uid is 0, which is exactly
+ * our case: overflow uid to the sandbox uid. Left in place, the builder would inherit
+ * `CAP_DAC_OVERRIDE` and walk straight through the read-only `/etc`, among everything
+ * else the mode bits are supposed to stop.
+ *
+ * The functional suite catches this (`linux-sandbox.sh`'s etc-write case), which is worth
+ * remembering: nothing about the build succeeding would have looked wrong.
+ *
+ * Must run *after* `setuid`, which needs `CAP_SETUID` to get from the overflow uid to the
+ * sandbox uid in the first place.
+ */
+bool dropCapabilities()
+{
+    static constexpr uint32_t LINUX_CAPABILITY_VERSION_3 = 0x20080522;
+    static constexpr uint32_t LINUX_CAPABILITY_U32S_3 = 2;
+
+    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) == -1 && errno != EINVAL)
+        return false;
+
+    struct
+    {
+        uint32_t version;
+        int pid;
+    } header = {LINUX_CAPABILITY_VERSION_3, 0};
+
+    /* All zero: nothing effective, permitted or inheritable. */
+    struct
+    {
+        uint32_t effective, permitted, inheritable;
+    } data[LINUX_CAPABILITY_U32S_3] = {};
+
+    return syscall(SYS_capset, &header, data) != -1;
+}
+
+/**
  * Drop to the build user, preserving the parent-death signal across it.
  *
  * `setuid` clears `PDEATHSIG`, and without restoring it a killed daemon leaves runaway
@@ -195,18 +250,24 @@ bool dropPrivileges(const View & spec)
     if (prctl(PR_GET_PDEATHSIG, &oldDeathSignal) == -1)
         return false;
 
-    auto supplementary = spec.getU64List(Field::SupplementaryGids);
-    std::vector<gid_t> gids;
-    gids.reserve(supplementary.size());
-    for (uint32_t i = 0; i < supplementary.size(); ++i) {
-        auto value = supplementary[i];
-        if (!value)
-            return false;
-        gids.push_back(static_cast<gid_t>(*value));
-    }
+    /* Only when asked. Inside a user namespace the parent typically writes "deny" to
+       /proc/<pid>/setgroups, which makes the call fail with EPERM --- and the sandboxed
+       path has already dropped supplementary groups before the namespace existed, so
+       there is nothing to do. An empty list is not the same as not asking. */
+    if (spec.getU64(Field::SetSupplementaryGids).value_or(0)) {
+        auto supplementary = spec.getU64List(Field::SupplementaryGids);
+        std::vector<gid_t> gids;
+        gids.reserve(supplementary.size());
+        for (uint32_t i = 0; i < supplementary.size(); ++i) {
+            auto value = supplementary[i];
+            if (!value)
+                return false;
+            gids.push_back(static_cast<gid_t>(*value));
+        }
 
-    if (setgroups(gids.size(), gids.data()) == -1)
-        return false;
+        if (setgroups(gids.size(), gids.data()) == -1)
+            return false;
+    }
     if (setgid(static_cast<gid_t>(*gid)) == -1)
         return false;
     if (setuid(static_cast<uid_t>(*uid)) == -1)
@@ -215,10 +276,252 @@ bool dropPrivileges(const View & spec)
     if (prctl(PR_SET_PDEATHSIG, oldDeathSignal) == -1)
         return false;
 
+    if (!dropCapabilities())
+        return false;
+
     /* Reparented while we were dropping privilege: the daemon is gone and nothing will
        ever reap us. */
     if (oldDeathSignal && getppid() != parentPid)
         raise(oldDeathSignal);
+
+    return true;
+}
+
+/**
+ * Detail for a sandbox setup failure, when there is more to say than `errno`.
+ *
+ * Bind-mount failures in particular are driven by `extra-sandbox-paths`, which is user
+ * input, so "Operation not permitted" is not a usable diagnosis --- and the functional
+ * suite greps for the specific wording. Both pointers are string literals or borrow from
+ * the launch-spec mapping, which outlives the process.
+ */
+const char * setupErrorWhat = nullptr;
+const char * setupErrorPath = nullptr;
+
+/** `mkdir -p` relative to a directory descriptor. Existing directories are fine. */
+bool makeDirs(int rootFd, const char * path)
+{
+    char buf[PATH_MAX];
+    size_t len = std::strlen(path);
+    if (len >= sizeof(buf))
+        return (errno = ENAMETOOLONG), false;
+    std::memcpy(buf, path, len + 1);
+
+    for (size_t i = 0; i <= len; ++i) {
+        if (buf[i] != '/' && buf[i] != '\0')
+            continue;
+        char saved = buf[i];
+        buf[i] = '\0';
+        if (buf[0] && mkdirat(rootFd, buf, 0777) == -1 && errno != EEXIST)
+            return false;
+        buf[i] = saved;
+    }
+
+    return true;
+}
+
+/**
+ * `mount(2)` onto a path inside the chroot.
+ *
+ * The target is built from the root's own path rather than `/proc/self/fd`, because at
+ * this point procfs is not yet mounted inside the sandbox and the host's may not be
+ * reachable by the time some of these run.
+ */
+bool mountAt(
+    const char * root, const char * relTarget, const char * source, const char * type, unsigned long flags,
+    const char * data)
+{
+    char target[PATH_MAX];
+    if (::snprintf(target, sizeof(target), "%s/%s", root, relTarget) >= static_cast<int>(sizeof(target)))
+        return (errno = ENAMETOOLONG), false;
+    return mount(source, target, type, flags, data) != -1;
+}
+
+/**
+ * Build the chroot: mounts, then `pivot_root`.
+ *
+ * Ordering here is load-bearing and matches `ChrootLinuxDerivationBuilder::enterChroot`
+ * exactly. In particular the store subtree is made `MS_SHARED` *before* the
+ * `unshare(CLONE_NEWNS)` below, which is what lets the daemon's `addDependency` --- i.e.
+ * recursive-nix --- make paths appear inside a sandbox that has already pivoted. The
+ * parent captures this namespace while we are still blocked on the sync byte; if this
+ * function ever runs before that read, recursive-nix breaks silently.
+ */
+bool enterChroot(const View & spec)
+{
+    const char * chrootRootDir = spec.getCString(Field::ChrootRootDir);
+
+    if (spec.getU64(Field::PrivateNetwork).value_or(0)) {
+        /* Bring up loopback. A sandboxed build gets a private network namespace, in
+           which even localhost is down until someone does this. */
+        int sock = socket(PF_INET, SOCK_DGRAM, IPPROTO_IP);
+        if (sock == -1)
+            return false;
+
+        struct ifreq ifr = {};
+        std::strncpy(ifr.ifr_name, "lo", sizeof(ifr.ifr_name) - 1);
+        ifr.ifr_flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
+        int rc = ioctl(sock, SIOCSIFFLAGS, &ifr);
+        close(sock);
+        if (rc == -1)
+            return false;
+    }
+
+    /* Fixed values, so that the hostname is not a source of impurity. */
+    if (sethostname("localhost", sizeof("localhost") - 1) == -1)
+        return false;
+    if (setdomainname("(none)", sizeof("(none)") - 1) == -1)
+        return false;
+
+    /* Make everything private first. Even inside a private mount namespace, mounting on
+       top of a shared subtree propagates outward; MS_PRIVATE is local to the namespace,
+       so this does not affect the host. */
+    if (mount(nullptr, "/", nullptr, MS_PRIVATE | MS_REC, nullptr) == -1)
+        return false;
+
+    /* Bind the chroot to itself so it counts as a separate filesystem, which pivot_root
+       requires. */
+    if (mount(chrootRootDir, chrootRootDir, nullptr, MS_BIND, nullptr) == -1)
+        return false;
+
+    /* Marking chrootRootDir itself MS_SHARED makes pivot_root fail with EINVAL --- the
+       original comment says "Don't know why" and neither do we --- so only the store
+       subtree is shared. That is the channel recursive-nix uses. */
+    const char * chrootStoreDir = spec.getCString(Field::ChrootStoreDir);
+    if (!chrootStoreDir)
+        return false;
+    if (mount(chrootStoreDir, chrootStoreDir, nullptr, MS_BIND, nullptr) == -1)
+        return false;
+    if (mount(nullptr, chrootStoreDir, nullptr, MS_SHARED, nullptr) == -1)
+        return false;
+
+    int rootFd = open(chrootRootDir, O_DIRECTORY | O_CLOEXEC);
+    if (rootFd == -1)
+        return false;
+
+    auto dirs = spec.getStringList(Field::CreateDirs);
+    for (uint32_t i = 0; i < dirs.size(); ++i) {
+        const char * dir = dirs.cstr(i);
+        if (!dir || !makeDirs(rootFd, dir)) {
+            close(rootFd);
+            return false;
+        }
+    }
+
+    auto linkPaths = spec.getStringList(Field::SymlinkPaths);
+    auto linkTargets = spec.getStringList(Field::SymlinkTargets);
+    for (uint32_t i = 0; i < linkPaths.size(); ++i) {
+        const char * path = linkPaths.cstr(i);
+        const char * target = linkTargets.cstr(i);
+        if (!path || !target || symlinkat(target, rootFd, path) == -1) {
+            close(rootFd);
+            return false;
+        }
+    }
+
+    auto sources = spec.getStringList(Field::MountSources);
+    auto targets = spec.getStringList(Field::MountTargets);
+    auto optional = spec.getU64List(Field::MountOptional);
+
+    if (targets.size() != sources.size() || optional.size() != sources.size()) {
+        close(rootFd);
+        errno = EINVAL;
+        return false;
+    }
+
+    for (uint32_t i = 0; i < sources.size(); ++i) {
+        const char * source = sources.cstr(i);
+        const char * target = targets.cstr(i);
+        if (!source || !target) {
+            close(rootFd);
+            errno = EINVAL;
+            return false;
+        }
+        auto err = nix::sandboxMount::bindPath(rootFd, source, target, optional[i].value_or(0) != 0);
+        if (err) {
+            close(rootFd);
+            setupErrorWhat = err.what;
+            setupErrorPath = err.path;
+            errno = err.errNo;
+            return false;
+        }
+    }
+
+    /* A fresh procfs, so the builder sees only its own PID namespace. */
+    if (!mountAt(chrootRootDir, "proc", "none", "proc", 0, nullptr)) {
+        close(rootFd);
+        return false;
+    }
+
+    if (spec.getU64(Field::MountSysfs).value_or(0)) {
+        if (!makeDirs(rootFd, "sys") || !mountAt(chrootRootDir, "sys", "none", "sysfs", 0, nullptr)) {
+            close(rootFd);
+            return false;
+        }
+    }
+
+    /* A private tmpfs on /dev/shm, so whatever the builder leaves there goes away with
+       the namespace. */
+    if (access("/dev/shm", F_OK) == 0) {
+        const char * size = spec.getCString(Field::SandboxShmSize);
+        char options[64];
+        ::snprintf(options, sizeof(options), "size=%s", size ? size : "50%");
+        if (!mountAt(chrootRootDir, "dev/shm", "none", "tmpfs", 0, options)) {
+            close(rootFd);
+            return false;
+        }
+    }
+
+    if (spec.getU64(Field::MountDevPts).value_or(0)) {
+        if (mountAt(chrootRootDir, "dev/pts", "none", "devpts", 0, "newinstance,mode=0620")) {
+            if (symlinkat("/dev/pts/ptmx", rootFd, "dev/ptmx") == -1 && errno != EEXIST) {
+                close(rootFd);
+                return false;
+            }
+            /* Some kernels create it with mode 0; best-effort. */
+            (void) !fchmodat(rootFd, "dev/pts/ptmx", 0666, 0);
+        } else if (errno == EINVAL) {
+            /* No CONFIG_DEVPTS_MULTIPLE_INSTANCES: share the host's instead. */
+            if (nix::sandboxMount::bindPath(rootFd, "/dev/pts", "dev/pts", false)
+                || nix::sandboxMount::bindPath(rootFd, "/dev/ptmx", "dev/ptmx", false)) {
+                close(rootFd);
+                return false;
+            }
+        } else {
+            close(rootFd);
+            return false;
+        }
+    }
+
+    if (spec.getU64(Field::MakeEtcReadOnly).value_or(0))
+        (void) !fchmodat(rootFd, "etc", 0555, 0);
+
+    close(rootFd);
+
+    /* Now split off a private mount namespace for the pivot. The one we leave behind ---
+       which the parent is holding an fd to --- keeps the host's filesystem visible, and
+       the MS_SHARED store above propagates into this new one. Without that split,
+       addDependency's setns would land in a namespace whose root is the sandbox, with no
+       way to reach the host store. */
+    if (unshare(CLONE_NEWNS) == -1)
+        return false;
+
+    /* So that /proc/self/cgroup reads as '/' rather than the daemon's cgroup. */
+    if (spec.getU64(Field::UnshareCgroup).value_or(0) && unshare(CLONE_NEWCGROUP) == -1)
+        return false;
+
+    if (chdir(chrootRootDir) == -1)
+        return false;
+    if (mkdir("real-root", 0500) == -1)
+        return false;
+    if (::syscall(SYS_pivot_root, ".", "real-root") == -1)
+        return false;
+    if (chroot(".") == -1)
+        return false;
+    if (umount2("real-root", MNT_DETACH) == -1)
+        return false;
+    if (rmdir("real-root") == -1)
+        return false;
 
     return true;
 }
@@ -245,6 +548,38 @@ int main(int argc, char ** argv)
     const char * builder = spec.getCString(Field::Builder);
     if (!builder)
         fail("launch spec has no builder", exitBadSpec);
+
+    /* A chroot spec means the parent still has work to do before we may touch anything:
+       it writes our uid/gid maps, and it captures this process's mount namespace for
+       recursive-nix's addDependency. Both must happen while we are still in the namespace
+       we were cloned into, so BLOCK HERE FIRST. Nothing above this point may mount,
+       unshare, or depend on the uid mapping. */
+    if (auto syncFd = spec.getU64(Field::SyncReadFd)) {
+        char go = 0;
+        ssize_t n = read(static_cast<int>(*syncFd), &go, 1);
+        if (n != 1 || go != '1')
+            fail("parent did not signal that the sandbox is ready", exitSetupFailed);
+        close(static_cast<int>(*syncFd));
+    }
+
+    if (spec.getCString(Field::ChrootRootDir)) {
+        errno = 0;
+        if (!enterChroot(spec)) {
+            if (setupErrorWhat) {
+                /* Formatted the way libstore's own SysError would render it, prefix and
+                   all. These are `extra-sandbox-paths` rejections: they are what the
+                   operator sees when a sandbox path is wrong, and the functional suite
+                   greps for the exact wording. Moving the code must not change the
+                   diagnostic. */
+                char detail[PATH_MAX + 256];
+                ::snprintf(
+                    detail, sizeof(detail), "error: %s '%s'", setupErrorWhat,
+                    setupErrorPath ? setupErrorPath : "(unknown)");
+                fail(detail, exitSetupFailed);
+            }
+            fail("cannot set up the sandbox", exitSetupFailed);
+        }
+    }
 
     if (auto chdirTo = spec.getCString(Field::Chdir)) {
         errno = 0;

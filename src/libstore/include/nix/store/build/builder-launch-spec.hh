@@ -73,8 +73,27 @@ enum class Field : uint32_t {
     Uid,         ///< u64: setuid target; absent means leave credentials alone
     Gid,         ///< u64: setgid target, required whenever Uid is present
     SupplementaryGids, ///< u64 list: passed to setgroups before dropping privilege
+    SetSupplementaryGids, ///< u64: nonzero to call setgroups at all; see the helper
     KeepFds,           ///< u64 list: fds to spare when closing inherited descriptors
     DisableCoreDumps,  ///< u64: nonzero to set RLIMIT_CORE to 0
+
+    /* Chroot sandbox. All absent on the non-chroot path, which is how the helper tells
+       the two apart: no ChrootRootDir means no sandbox to build. */
+
+    ChrootRootDir,  ///< string: the sandbox root, on the host
+    ChrootStoreDir, ///< string: the store inside it, marked MS_SHARED for recursive-nix
+    MountSources,   ///< string list: what to bind, host paths
+    MountTargets,   ///< string list: where, relative to ChrootRootDir; parallel to sources
+    MountOptional,  ///< u64 list: nonzero to skip a missing source; parallel to sources
+    CreateDirs,     ///< string list: directories to create first, relative to the root
+    SymlinkPaths,   ///< string list: symlinks to create, relative to the root
+    SymlinkTargets, ///< string list: what they point at; parallel to SymlinkPaths
+    PrivateNetwork, ///< u64: nonzero to bring up loopback in the new net namespace
+    SandboxShmSize, ///< string: size= option for the /dev/shm tmpfs
+    MountSysfs,     ///< u64: nonzero to mount sysfs, needed by uid-range builds
+    MountDevPts,    ///< u64: nonzero to mount a private devpts instance
+    UnshareCgroup,  ///< u64: nonzero to unshare the cgroup namespace before pivoting
+    MakeEtcReadOnly, ///< u64: nonzero to chmod /etc 0555 once it is populated
 
     Count, ///< not a field
 };
@@ -84,7 +103,7 @@ inline constexpr uint32_t fieldCount = static_cast<uint32_t>(Field::Count);
 /** "NIXLNCH" plus a NUL, little-endian. */
 inline constexpr uint64_t magic = 0x00'48'43'4e'4c'58'49'4eULL;
 
-inline constexpr uint32_t formatVersion = 2;
+inline constexpr uint32_t formatVersion = 4;
 
 /** Slot offset meaning "this field was never set", distinct from "set to empty". */
 inline constexpr uint32_t absent = 0xffffffffu;

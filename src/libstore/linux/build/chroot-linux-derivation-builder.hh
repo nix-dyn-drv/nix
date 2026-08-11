@@ -59,6 +59,10 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
     void killSandbox(bool getStats) override;
 
     void addDependencyImpl(const StorePath & path) override;
+
+#ifdef __linux__
+    void addLaunchSpecFields(launchSpec::Writer & spec) override;
+#endif
 };
 
 } // namespace nix

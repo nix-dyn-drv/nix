@@ -2,6 +2,9 @@
 
 #include "nix/store/aws-creds.hh"
 #include "nix/store/build/derivation-builder.hh"
+#ifdef __linux__
+#  include "nix/store/build/builder-launch-spec.hh"
+#endif
 #include "nix/store/build/socket-external-builder.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/local-store.hh"
@@ -320,7 +323,18 @@ protected:
      * Only used on the `NIX_PROTO_LIBEXEC_LAUNCH` path. Runs in the parent, before any
      * clone, so it may allocate freely.
      */
+    /** Where `nix-launch-builder` lives; overridable for uninstalled build trees. */
+    std::filesystem::path launchBuilderPath();
+
     AutoCloseFD makeLaunchSpec();
+
+    /**
+     * Contribute builder-specific fields to the launch spec.
+     *
+     * The base implementation adds nothing: the simple path needs no sandbox. The chroot
+     * builder overrides this to describe its mounts.
+     */
+    virtual void addLaunchSpecFields(launchSpec::Writer & spec) {}
 #endif
 
 #if NIX_WITH_AWS_AUTH

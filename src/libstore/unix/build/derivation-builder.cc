@@ -797,7 +797,7 @@ std::optional<AwsCredentials> DerivationBuilderImpl::preResolveAwsCredentials()
  * Where `nix-launch-builder` lives. The env override exists because the test and
  * benchmark rigs run straight out of the build tree, which is never installed.
  */
-static std::filesystem::path launchBuilderPath()
+std::filesystem::path DerivationBuilderImpl::launchBuilderPath()
 {
     if (auto override_ = getEnv("NIX_PROTO_LAUNCH_BUILDER"))
         return *override_;
@@ -834,7 +834,10 @@ AutoCloseFD DerivationBuilderImpl::makeLaunchSpec()
         spec.setU64(Field::Uid, buildUser->getUID());
         spec.setU64(Field::Gid, buildUser->getGID());
         spec.setU64List(Field::SupplementaryGids, buildUser->getSupplementaryGIDs());
+        spec.setU64(Field::SetSupplementaryGids, 1);
     }
+
+    addLaunchSpecFields(spec);
 
     auto arena = spec.finish();
     AutoCloseFD fd{toSealedMemfd(arena)};

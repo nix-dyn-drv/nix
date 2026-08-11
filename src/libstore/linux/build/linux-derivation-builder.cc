@@ -13,6 +13,7 @@
 #include "nix/util/file-system-at.hh"
 #include "nix/util/logging.hh"
 #include "nix/util/serialise.hh"
+#include "nix/store/build/child.hh"
 #include "linux/fchmodat2-compat.hh"
 
 #include <algorithm>
@@ -31,6 +32,7 @@
 #include <sys/syscall.h>
 #include <sys/prctl.h>
 #include <grp.h>
+#include <linux/capability.h>
 
 #if HAVE_SECCOMP
 #  include <seccomp.h>
@@ -75,6 +77,8 @@ static int move_mount(int sourceDirFd, const char * source, int destDirFd, const
 #endif
 
 namespace nix {
+
+static void raiseAmbientCaps();
 
 void setupSeccomp(const LocalSettings & localSettings)
 {
@@ -552,6 +556,16 @@ void ChrootLinuxDerivationBuilder::startChild()
     Pipe sendPid;
     sendPid.create();
 
+    /* Built before the clone, because it names the sync pipe the child will block on and
+       because building it needs the heap. Empty on the lever-off path. */
+    AutoCloseFD specFd;
+    std::filesystem::path helperPath;
+    bool useHelper = getEnv("NIX_PROTO_LIBEXEC_LAUNCH") == "1" && !drv.isBuiltin();
+    if (useHelper) {
+        specFd = makeLaunchSpec();
+        helperPath = launchBuilderPath();
+    }
+
     Pid helper = startProcess([&]() {
         sendPid.readSide.close();
 
@@ -578,7 +592,43 @@ void ChrootLinuxDerivationBuilder::startChild()
             if (usingUserNamespace)
                 options.cloneFlags |= CLONE_NEWUSER;
 
-            pid_t child = startProcess([this, args = std::move(args)]() { runChild(std::move(args)); }, options);
+            pid_t child;
+
+            if (useHelper) {
+                child = startProcess(
+                    [&]() {
+                        commonChildInit();
+
+                        /* Seccomp, NO_NEW_PRIVS, landlock and personality all survive
+                           execve, so they stay here rather than crossing the spec --- the
+                           helper links libc alone and could not install a BPF program
+                           anyway. Note the ordering difference this creates: today they
+                           are applied *after* pivot_root, and here they are applied
+                           before the helper mounts anything. The filter permits mount,
+                           pivot_root and setuid, so the setup still runs; if it ever
+                           stops permitting them, this call has to move into the helper
+                           with the program carried as bytes. */
+                        LinuxDerivationBuilder::enterChroot();
+
+                        /* Both fds must survive the exec: the spec to be mapped, and the
+                           sync pipe so the helper can block until the parent has written
+                           our uid map and captured our mount namespace. */
+                        if (fcntl(specFd.get(), F_SETFD, 0) == -1)
+                            throw SysError("clearing close-on-exec on the launch spec");
+                        if (fcntl(userNamespaceSync.readSide.get(), F_SETFD, 0) == -1)
+                            throw SysError("clearing close-on-exec on the sandbox sync pipe");
+
+                        /* Last, because it drops this process's effective set. */
+                        raiseAmbientCaps();
+
+                        auto fdArg = fmt("%d", specFd.get());
+                        execl(helperPath.c_str(), "nix-launch-builder", fdArg.c_str(), nullptr);
+
+                        throw SysError("executing %s", PathFmt(helperPath));
+                    },
+                    options);
+            } else
+                child = startProcess([this, args = std::move(args)]() { runChild(std::move(args)); }, options);
 
             writeFull(sendPid.writeSide.get(), fmt("%d\n", child));
             _exit(0);
@@ -918,6 +968,163 @@ void ChrootLinuxDerivationBuilder::enterChroot()
         throw SysError("cannot remove real-root directory");
 
     LinuxDerivationBuilder::enterChroot();
+}
+
+/**
+ * Make every capability survive the `execve` into `nix-launch-builder`.
+ *
+ * The helper is exec'd before the parent has written our `uid_map`, so our euid inside
+ * the new user namespace is the overflow uid --- not root. For a file with no file
+ * capabilities the kernel then computes `P'(permitted) = P(ambient)` on exec, so without
+ * this the helper starts with nothing and its first `mount` fails with EPERM. Raising the
+ * ambient set is what carries `CAP_SYS_ADMIN` across.
+ *
+ * Adapted from Lix (`lix/libstore/platform/linux.cc:205-241`, LGPL-2.1-or-later),
+ * including its reason for going around libcap --- a large build closure for a handful of
+ * bits --- and its `EINVAL` swallow, which covers kernels older than the capability
+ * numbers these headers know about.
+ */
+static void raiseAmbientCaps()
+{
+    static constexpr uint32_t LINUX_CAPABILITY_VERSION_3 = 0x20080522;
+    static constexpr uint32_t LINUX_CAPABILITY_U32S_3 = 2;
+
+    struct
+    {
+        uint32_t version;
+        int pid;
+    } header = {LINUX_CAPABILITY_VERSION_3, 0};
+
+    struct
+    {
+        uint32_t effective, permitted, inheritable;
+    } data[LINUX_CAPABILITY_U32S_3] = {};
+
+    /* Ambient capabilities may only be raised for capabilities that are already both
+       permitted and inheritable. Effective is left alone: this process has already done
+       everything it needs caps for, and only the exec'd helper requires them. */
+    for (unsigned cap = 0; cap <= CAP_LAST_CAP; ++cap) {
+        assert(cap / 32 < LINUX_CAPABILITY_U32S_3);
+        data[cap / 32].permitted |= 1u << (cap % 32);
+        data[cap / 32].inheritable |= 1u << (cap % 32);
+    }
+
+    if (syscall(SYS_capset, &header, data) == -1)
+        throw SysError("setting capabilities for the sandbox setup helper");
+
+    for (unsigned cap = 0; cap <= CAP_LAST_CAP; ++cap)
+        if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0) == -1 && errno != EINVAL)
+            throw SysError("raising ambient capabilities for the sandbox setup helper");
+}
+
+void ChrootLinuxDerivationBuilder::addLaunchSpecFields(launchSpec::Writer & spec)
+{
+    using namespace launchSpec;
+
+    /* Correct the credentials the base class wrote. Inside the sandbox we drop to the
+       *sandbox* uid, which the user namespace maps back to the build user --- not to the
+       build user's own host uid --- and `setUser` sets no supplementary groups here,
+       because they were already dropped before the namespace was created. */
+    spec.setU64(Field::Uid, sandboxUid());
+    spec.setU64(Field::Gid, sandboxGid());
+    /* And do NOT call setgroups: the parent writes "deny" to the namespace's setgroups
+       file, which makes the call EPERM, and the groups were dropped before the namespace
+       existed anyway. ChrootLinuxDerivationBuilder::setUser does not call it either. */
+    spec.setU64(Field::SetSupplementaryGids, 0);
+
+    /* This mirrors the first half of enterChroot(). Everything here is either pure
+       computation or a write to a host directory the parent already owns and already
+       populates (it writes /etc/passwd and /etc/group there a few lines earlier), so it
+       does not need the child's namespaces.
+
+       What deliberately does NOT move is anything whose *result* the builder can observe
+       through ownership: the directories and symlinks below are created by the helper,
+       inside the user namespace, so they end up owned by the build user exactly as they
+       are today. Creating them here would leave them owned by the daemon, which reads as
+       `nobody` inside the sandbox. */
+
+    auto paths = pathsInChroot;
+    Strings deviceNodes;
+
+    if (paths.find("/dev") == paths.end()) {
+        deviceNodes.push_back("/dev/full");
+        if (systemFeatures.count("kvm") && pathExists("/dev/kvm"))
+            deviceNodes.push_back("/dev/kvm");
+        deviceNodes.push_back("/dev/null");
+        deviceNodes.push_back("/dev/random");
+        deviceNodes.push_back("/dev/tty");
+        deviceNodes.push_back("/dev/urandom");
+        deviceNodes.push_back("/dev/zero");
+
+        spec.setStringList(Field::CreateDirs, Strings{"dev/shm", "dev/pts", "proc"});
+        spec.setStringList(Field::SymlinkPaths, Strings{"dev/fd", "dev/stdin", "dev/stdout", "dev/stderr"});
+        spec.setStringList(
+            Field::SymlinkTargets,
+            Strings{"/proc/self/fd", "/proc/self/fd/0", "/proc/self/fd/1", "/proc/self/fd/2"});
+    } else
+        spec.setStringList(Field::CreateDirs, Strings{"proc"});
+
+    if (!derivationType.isSandboxed()) {
+        /* Only use nss functions to resolve hosts and services, to limit the impurities
+           a fixed-output derivation can pick up. */
+        writeFile(chrootRootDir / "etc" / "nsswitch.conf", "hosts: files dns\nservices: files\n");
+
+        /* These realistically might not exist, e.g. when testing fixed-output
+           derivations from inside a pure one. */
+        for (auto & path : {"/etc/resolv.conf", "/etc/services", "/etc/hosts"})
+            if (pathExists(path))
+                deviceNodes.push_back(path);
+
+        if (auto & caFile = fileTransferSettings.caFile.get())
+            if (pathExists(*caFile))
+                paths.try_emplace("/etc/ssl/certs/ca-certificates.crt", canonPath(caFile->native(), true), true);
+    }
+
+    for (auto & i : deviceNodes)
+        paths.emplace(i, canonPath(i, true)); // resolve symlinks, for backwards compatibility
+
+    Strings sources, targets;
+    std::vector<uint64_t> optional;
+
+    for (auto & i : paths) {
+        if (i.second.source == "/proc")
+            continue; // backwards compatibility
+#if HAVE_EMBEDDED_SANDBOX_SHELL
+        if (i.second.source == "__embedded_sandbox_shell__") {
+            /* A file the parent materialises rather than a mount, so it never reaches
+               the helper's mount list. */
+            static constexpr unsigned char sh[] = {
+#  embed EMBEDDED_SANDBOX_SHELL_PATH
+            };
+            auto dst = chrootRootDir / i.first.relative_path();
+            createDirs(dst.parent_path());
+            writeFile(dst, std::string_view((const char *) sh, sizeof(sh)));
+            chmod(dst, 0555);
+            continue;
+        }
+#endif
+        sources.push_back(i.second.source.native());
+        targets.push_back(i.first.relative_path().native());
+        optional.push_back(i.second.optional ? 1 : 0);
+    }
+
+    spec.setStringList(Field::MountSources, sources);
+    spec.setStringList(Field::MountTargets, targets);
+    spec.setU64List(Field::MountOptional, optional);
+
+    spec.setString(Field::ChrootRootDir, chrootRootDir.native());
+    spec.setString(
+        Field::ChrootStoreDir, (chrootRootDir / std::filesystem::path(store.storeDir).relative_path()).native());
+
+    spec.setU64(Field::PrivateNetwork, derivationType.isSandboxed() ? 1 : 0);
+    spec.setString(Field::SandboxShmSize, localSettings.sandboxShmSize.get());
+    spec.setU64(Field::MountSysfs, buildUser && buildUser->getUIDCount() != 1 ? 1 : 0);
+    spec.setU64(
+        Field::MountDevPts,
+        pathExists("/dev/pts/ptmx") && !pathExists(chrootRootDir / "dev" / "ptmx") && !paths.count("/dev/pts") ? 1 : 0);
+    spec.setU64(Field::UnshareCgroup, cgroup ? 1 : 0);
+    spec.setU64(Field::SyncReadFd, userNamespaceSync.readSide.get());
+    spec.setU64(Field::MakeEtcReadOnly, drvOptions.useUidRange(drv) ? 0 : 1);
 }
 
 void ChrootLinuxDerivationBuilder::setUser()
