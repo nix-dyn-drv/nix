@@ -12,7 +12,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include <sodium.h>
 #include <boost/lexical_cast.hpp>
 #include <stdint.h>
 
@@ -47,8 +46,11 @@ void initLibUtil()
     // This is not actually the main point of this check, but let's make sure anyway:
     assert(caught);
 
-    if (sodium_init() == -1)
-        throw Error("could not initialise libsodium");
+    /* libsodium is NOT initialised here any more. It is initialised on first use in
+       signature/local-keys.cc instead, because `sodium_alloc_init`'s page-size probing
+       showed up as ~2.4% of a no-op build's wall (100% of the `sysconf` samples) in a
+       process that never verifies a signature -- substitution off means there is
+       nothing to verify. See `ensureSodiumInitialised`. */
 }
 
 //////////////////////////////////////////////////////////////////////

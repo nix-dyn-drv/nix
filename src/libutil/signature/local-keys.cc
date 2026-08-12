@@ -1,5 +1,6 @@
 #include <nlohmann/json.hpp>
 #include <ranges>
+#include <mutex>
 #include <sodium.h>
 
 #include "nix/util/base-n.hh"
@@ -101,6 +102,31 @@ std::string Key::to_string() const
     return serializeColonBase64(name, key);
 }
 
+/**
+ * libsodium requires initialisation before any `crypto_*` call. This used to happen
+ * unconditionally in `initLibUtil()`, so every nix invocation paid
+ * `sodium_alloc_init`'s page-size probing whether or not a signature was ever
+ * touched: profiling a no-op build put `sysconf` at ~2.4% of wall with 100% of those
+ * samples attributed to `sodium_alloc_init`. A build with substitution off never
+ * verifies a signature at all.
+ *
+ * `sodium_init()` is documented as idempotent and thread-safe once it has succeeded;
+ * `call_once` covers the first call. The result is recorded rather than thrown from
+ * inside the callable, because throwing there leaves the once-flag unset and every
+ * later call would retry the init.
+ *
+ * The `Key` constructors are deliberately NOT guarded: they only compare against
+ * `crypto_sign_*BYTES`, which are macros and need no initialised library.
+ */
+static void ensureSodiumInitialised()
+{
+    static std::once_flag once;
+    static bool ok = false;
+    std::call_once(once, [] { ok = sodium_init() != -1; });
+    if (!ok)
+        throw Error("could not initialise libsodium");
+}
+
 SecretKey::SecretKey(std::string_view s)
     : Key{s, true}
 {
@@ -110,6 +136,7 @@ SecretKey::SecretKey(std::string_view s)
 
 Signature SecretKey::signDetached(std::string_view data) const
 {
+    ensureSodiumInitialised();
     unsigned char sig[crypto_sign_BYTES];
     unsigned long long sigLen;
     crypto_sign_detached(sig, &sigLen, (unsigned char *) data.data(), data.size(), (unsigned char *) key.data());
@@ -121,6 +148,7 @@ Signature SecretKey::signDetached(std::string_view data) const
 
 PublicKey SecretKey::toPublicKey() const
 {
+    ensureSodiumInitialised();
     unsigned char pk[crypto_sign_PUBLICKEYBYTES];
     crypto_sign_ed25519_sk_to_pk(pk, (unsigned char *) key.data());
     return PublicKey(name, std::string((char *) pk, crypto_sign_PUBLICKEYBYTES));
@@ -128,6 +156,7 @@ PublicKey SecretKey::toPublicKey() const
 
 SecretKey SecretKey::generate(std::string_view name)
 {
+    ensureSodiumInitialised();
     unsigned char pk[crypto_sign_PUBLICKEYBYTES];
     unsigned char sk[crypto_sign_SECRETKEYBYTES];
     if (crypto_sign_keypair(pk, sk) != 0)
@@ -153,6 +182,7 @@ bool PublicKey::verifyDetached(std::string_view data, const Signature & sig) con
 
 bool PublicKey::verifyDetachedAnon(std::string_view data, const Signature & sig) const
 {
+    ensureSodiumInitialised();
     if (sig.sig.size() != crypto_sign_BYTES)
         throw Error("signature is not valid");
 
