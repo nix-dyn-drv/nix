@@ -2,9 +2,15 @@
 #include "nix/util/ref.hh"
 #include "nix/util/fmt.hh"
 #include "nix/util/signals.hh"
+#include "nix/util/environment-variables.hh"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstring>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #include <sodium.h>
 #include <boost/lexical_cast.hpp>
@@ -85,20 +91,147 @@ std::string replaceStrings(std::string res, std::string_view from, std::string_v
     return res;
 }
 
+/**
+ * Simultaneous single-pass rewrite.
+ *
+ * The previous implementation was quadratic twice over, and at graph scale both
+ * factors grow together:
+ *
+ *   for (each of N rewrites)          // N full scans of the subject
+ *     while (s.find(from, j) ...)
+ *       s.replace(j, from.size(), to) // memmoves the ENTIRE tail per match
+ *                                     // whenever from.size() != to.size()
+ *
+ * Resolving a CA derivation rewrites the structured-attrs `__json` blob, which is
+ * 0.6-35 MB for a chunked whole-graph build, with one rewrite entry per resolved
+ * input. Both N and the blob grow as a build proceeds, so per-derivation cost
+ * climbs with the work already done. Measured on whole-graph Chromium dispatch:
+ * the late phase ran ~44.5 s per chunk against ~1.3 s early (34x), and a 180 s
+ * profile of it attributed 89.6% of the parent's CPU to this one call chain
+ * (applyRewrites -> StructuredAttrs::rewrite -> rewriteStrings), split 67.8%
+ * memcpy (the tail shifts) / 19.7% memchr+memcmp (the repeated scans).
+ *
+ * This version walks the subject ONCE and applies whichever rewrite matches at
+ * each position, appending into a fresh buffer so nothing is ever shifted:
+ * O(|s|) regardless of N, and no per-match tail memmove.
+ *
+ * Semantics: rewrites are applied SIMULTANEOUSLY, longest key first. That is the
+ * natural reading of "replace all occurrences of the keys", and it differs from
+ * the old sequential behaviour only when one rewrite's output could itself be
+ * matched by another rewrite. Nix's callers cannot hit that: `resolve()` maps
+ * fixed 53-byte placeholders ('/' + 52 base32 chars) to store paths, and
+ * `make-content-addressed` maps store paths to store paths; in both, the hash
+ * part makes keys mutually non-overlapping. Applying simultaneously also removes
+ * a latent hang in the old loop, which restarted `find` AT the replacement
+ * rather than after it, and so spun forever if a value contained its own key.
+ *
+ * `matches` positions are offsets in the ORIGINAL subject. The only caller that
+ * passes it (RewritingSink) asserts `from.size() == to.size()` for every rewrite,
+ * so original and rewritten offsets coincide there and the contract is unchanged.
+ *
+ * NIX_PROTO_REWRITE_FAST=0 restores the old implementation, so the two can be
+ * A/B'd in one binary rather than by swapping libraries.
+ */
 std::string
 rewriteStrings(std::string s, const StringMap & rewrites, std::set<uint64_t> * matches, uint64_t offsetShift)
 {
-    for (auto & i : rewrites) {
-        if (i.first == i.second)
-            continue;
-        size_t j = 0;
-        while ((j = s.find(i.first, j)) != s.npos) {
-            if (matches)
-                matches->insert(j + offsetShift);
-            s.replace(j, i.first.size(), i.second);
+    static const bool fast = getEnv("NIX_PROTO_REWRITE_FAST").value_or("1") != "0";
+
+    if (!fast) {
+        for (auto & i : rewrites) {
+            if (i.first == i.second)
+                continue;
+            size_t j = 0;
+            while ((j = s.find(i.first, j)) != s.npos) {
+                if (matches)
+                    matches->insert(j + offsetShift);
+                s.replace(j, i.first.size(), i.second);
+            }
         }
+        return s;
     }
-    return s;
+
+    if (rewrites.empty() || s.empty())
+        return s;
+
+    /* Index the rewrites: a lookup table keyed on the candidate's first byte (so
+       the scan can skip whole runs), plus the distinct key lengths, longest
+       first. Nix's hot case is a set of equal-length placeholders, so `lengths`
+       is normally a single entry and the inner loop runs once. */
+    std::array<bool, 256> isFirstByte{};
+    std::vector<size_t> lengths;
+    std::unordered_map<std::string_view, const std::string *> byKey;
+    unsigned char soleFirstByte = 0;
+    size_t distinctFirstBytes = 0;
+
+    for (auto & [from, to] : rewrites) {
+        if (from.empty() || from == to)
+            continue;
+        byKey.emplace(std::string_view{from}, &to);
+        auto fb = static_cast<unsigned char>(from[0]);
+        if (!isFirstByte[fb]) {
+            isFirstByte[fb] = true;
+            soleFirstByte = fb;
+            ++distinctFirstBytes;
+        }
+        if (std::find(lengths.begin(), lengths.end(), from.size()) == lengths.end())
+            lengths.push_back(from.size());
+    }
+    if (byKey.empty())
+        return s;
+    std::sort(lengths.begin(), lengths.end(), std::greater<size_t>());
+
+    const char * data = s.data();
+    const size_t n = s.size();
+    std::string out;
+    bool any = false;
+    size_t i = 0, copied = 0;
+
+    while (i < n) {
+        /* Skip to the next byte that could begin a key. With a single distinct
+           first byte -- the usual case, '/' -- this is one memchr over the gap
+           rather than a byte-at-a-time loop. */
+        if (distinctFirstBytes == 1) {
+            auto p = static_cast<const char *>(memchr(data + i, soleFirstByte, n - i));
+            if (!p)
+                break;
+            i = static_cast<size_t>(p - data);
+        } else if (!isFirstByte[static_cast<unsigned char>(data[i])]) {
+            ++i;
+            continue;
+        }
+
+        bool hit = false;
+        for (size_t len : lengths) {
+            if (i + len > n)
+                continue;
+            auto it = byKey.find(std::string_view{data + i, len});
+            if (it == byKey.end())
+                continue;
+            if (!any) {
+                /* Allocate lazily: a subject with no match at all is returned
+                   untouched rather than copied, which is the common case for
+                   most env values and every plain string that names no input. */
+                out.reserve(n + n / 8);
+                any = true;
+            }
+            out.append(data + copied, i - copied);
+            if (matches)
+                matches->insert(i + offsetShift);
+            out.append(*it->second);
+            i += len;
+            copied = i;
+            hit = true;
+            break;
+        }
+        if (!hit)
+            ++i;
+    }
+
+    if (!any)
+        return s;
+    out.append(data + copied, n - copied);
+    return out;
 }
 
 template<class N>

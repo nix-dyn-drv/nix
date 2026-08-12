@@ -252,6 +252,115 @@ TEST(rewriteStrings, doesntOccur)
     ASSERT_EQ(rewriteStrings("this and that", rewrites), "this and that");
 }
 
+/* The single-pass rewrite must agree with the old sequential one everywhere Nix
+   actually uses it. These pin the behaviours a one-pass rewrite could plausibly
+   get wrong. */
+
+TEST(rewriteStrings, multipleKeysAppliedInOnePass)
+{
+    StringMap rewrites;
+    rewrites["aaa"] = "1";
+    rewrites["bbb"] = "22";
+    rewrites["ccc"] = "333";
+
+    ASSERT_EQ(rewriteStrings("aaa bbb ccc aaa", rewrites), "1 22 333 1");
+}
+
+/* Replacements both longer and shorter than their key, so any bookkeeping error
+   in the copied-so-far offset shows up as a misplaced segment. */
+TEST(rewriteStrings, growingAndShrinkingReplacements)
+{
+    StringMap rewrites;
+    rewrites["short"] = "muuuuuuch longer";
+    rewrites["a very long key"] = "x";
+
+    ASSERT_EQ(rewriteStrings("[short]{a very long key}short", rewrites), "[muuuuuuch longer]{x}muuuuuuch longer");
+}
+
+/* Longest key wins when two keys match at the same position. The old code's
+   answer depended on std::map iteration order; this pins the deterministic rule. */
+TEST(rewriteStrings, longestKeyWinsAtSamePosition)
+{
+    StringMap rewrites;
+    rewrites["/abc"] = "SHORT";
+    rewrites["/abcdef"] = "LONG";
+
+    ASSERT_EQ(rewriteStrings("/abcdef", rewrites), "LONG");
+    ASSERT_EQ(rewriteStrings("/abcXY", rewrites), "SHORTXY");
+}
+
+/* A value containing its own key hung the old implementation, which restarted
+   `find` AT the replacement rather than after it. Simultaneous application
+   terminates and rewrites each occurrence exactly once. */
+TEST(rewriteStrings, valueContainingItsOwnKeyTerminates)
+{
+    StringMap rewrites;
+    rewrites["/nix"] = "/nix/store/nix";
+
+    ASSERT_EQ(rewriteStrings("/nix and /nix", rewrites), "/nix/store/nix and /nix/store/nix");
+}
+
+TEST(rewriteStrings, adjacentAndBoundaryMatches)
+{
+    StringMap rewrites;
+    rewrites["ab"] = "X";
+
+    ASSERT_EQ(rewriteStrings("abab", rewrites), "XX");
+    ASSERT_EQ(rewriteStrings("ab", rewrites), "X");
+    ASSERT_EQ(rewriteStrings("zab", rewrites), "zX");
+    ASSERT_EQ(rewriteStrings("abz", rewrites), "Xz");
+    /* A trailing partial key must not read past the end. */
+    ASSERT_EQ(rewriteStrings("za", rewrites), "za");
+}
+
+TEST(rewriteStrings, identityRewriteIsSkipped)
+{
+    StringMap rewrites;
+    rewrites["same"] = "same";
+    rewrites["x"] = "y";
+
+    ASSERT_EQ(rewriteStrings("same x", rewrites), "same y");
+}
+
+/* RewritingSink is the only caller passing `matches`, and it asserts every
+   rewrite is length-preserving; under that constraint the reported offsets are
+   identical in the original and the rewritten string. */
+TEST(rewriteStrings, matchOffsetsWithEqualLengths)
+{
+    StringMap rewrites;
+    rewrites["abcd"] = "WXYZ";
+    std::set<uint64_t> matches;
+
+    ASSERT_EQ(rewriteStrings("--abcd--abcd", rewrites, &matches), "--WXYZ--WXYZ");
+    ASSERT_EQ(matches, (std::set<uint64_t>{2, 8}));
+}
+
+TEST(rewriteStrings, matchOffsetsHonourOffsetShift)
+{
+    StringMap rewrites;
+    rewrites["abcd"] = "WXYZ";
+    std::set<uint64_t> matches;
+
+    ASSERT_EQ(rewriteStrings("--abcd", rewrites, &matches, 1000), "--WXYZ");
+    ASSERT_EQ(matches, (std::set<uint64_t>{1002}));
+}
+
+/* The shape Nix actually rewrites: fixed-length placeholders ('/' + 52 base32
+   chars) mapping to longer, variable-length store paths, several per subject. */
+TEST(rewriteStrings, placeholderToStorePathShape)
+{
+    StringMap rewrites;
+    std::string p1 = "/" + std::string(52, 'a');
+    std::string p2 = "/" + std::string(52, 'b');
+    rewrites[p1] = "/nix/store/" + std::string(32, '0') + "-foo";
+    rewrites[p2] = "/nix/store/" + std::string(32, '1') + "-bar-longer-name";
+
+    auto subject = "{\"a\":\"" + p1 + "\",\"b\":\"" + p2 + "\",\"c\":\"" + p1 + "\"}";
+    auto expect = "{\"a\":\"" + rewrites[p1] + "\",\"b\":\"" + rewrites[p2] + "\",\"c\":\"" + rewrites[p1] + "\"}";
+
+    ASSERT_EQ(rewriteStrings(subject, rewrites), expect);
+}
+
 /* ----------------------------------------------------------------------------
  * replaceStrings
  * --------------------------------------------------------------------------*/
