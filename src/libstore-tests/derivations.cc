@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <utility>
 #include <nlohmann/json.hpp>
 
 #include "nix/store/derivations.hh"
@@ -391,6 +392,90 @@ TEST_F(TryResolveTest, exportReferencesGraphPlaceholderSubpath_structuredAttrs)
     };
 
     exportRefGraphSubpathTest("export-ref-subpath-sa", drv, &*drv.structuredAttrs);
+}
+
+/* ----------------------------------------------------------------------------
+ * StructuredAttrs copy semantics
+ *
+ * Copying deliberately leaves the copy's DOM cache COLD when the raw bytes come
+ * along, because the DOM is reconstructible from them. That must be invisible:
+ * a copy has to compare equal, unparse identically, and read identically. These
+ * pin that, so the optimisation cannot quietly become a correctness bug.
+ * --------------------------------------------------------------------------*/
+
+TEST(StructuredAttrsCopy, copyIsValueEqualWithColdCache)
+{
+    auto encoded = R"({"b":"two","a":"one","nested":{"k":[1,2,3]}})";
+    auto orig = StructuredAttrs::parse(std::string_view{encoded});
+
+    auto copy = orig;
+
+    /* Equal by value even though the copy has not built a DOM. */
+    ASSERT_EQ(copy, orig);
+    /* And the bytes it hands back are the ones it was given, verbatim. */
+    ASSERT_EQ(copy.unparse().second, encoded);
+    ASSERT_EQ(copy.unparse().second, orig.unparse().second);
+    /* Reading through the copy builds its own DOM and agrees. */
+    ASSERT_EQ(copy.dom(), orig.dom());
+}
+
+TEST(StructuredAttrsCopy, copyIsIndependentAfterRewrite)
+{
+    auto encoded = R"({"path":"/AAAA","other":"keep"})";
+    auto orig = StructuredAttrs::parse(std::string_view{encoded});
+    /* Read the ORIGINAL first, through the CONST overload: that materializes the
+       DOM while leaving the bytes in place, which is the state `DerivationOptions`
+       leaves every derivation in (it holds a `const StructuredAttrs *`) and the
+       exact case the copy is specialised for. Reading through the NON-const
+       overload would instead drop the bytes -- pinned by the next test, and the
+       distinction is easy to get wrong: writing `orig.dom()` here silently
+       selects the mutating overload. */
+    ASSERT_TRUE(std::as_const(orig).dom().contains("path"));
+
+    auto copy = orig;
+    StringMap rewrites{{"/AAAA", "/nix/store/bbbb-x"}};
+    copy.rewrite(rewrites);
+
+    /* Verbatim bytes, in the original key order -- proof the rewrite went through
+       `rawEncoded` and not a DOM round trip, which would re-emit keys sorted. */
+    ASSERT_EQ(copy.unparse().second, R"({"path":"/nix/store/bbbb-x","other":"keep"})");
+    /* The original must be untouched by the copy's rewrite. */
+    ASSERT_EQ(orig.unparse().second, encoded);
+    ASSERT_NE(copy, orig);
+}
+
+/* The mutating `dom()` drops the bytes, because a caller that can change the DOM
+   makes them stale. After that a copy has only the DOM to duplicate, and both
+   `rewrite()` and `unparse()` must fall back to the round trip -- which re-emits
+   keys in `std::map` order. Pinned because the fast paths above are selected by
+   `rawEncoded` being present, so its lifetime IS the optimisation's precondition. */
+TEST(StructuredAttrsCopy, mutableDomAccessDropsBytesAndForcesRoundTrip)
+{
+    auto encoded = R"({"path":"/AAAA","other":"keep"})";
+    auto orig = StructuredAttrs::parse(std::string_view{encoded});
+
+    (void) orig.dom(); // non-const: drops rawEncoded
+
+    auto copy = orig;
+    StringMap rewrites{{"/AAAA", "/nix/store/bbbb-x"}};
+    copy.rewrite(rewrites);
+
+    /* Same VALUE as the fast path, but serialized from the DOM, hence sorted. */
+    ASSERT_EQ(copy.unparse().second, R"({"other":"keep","path":"/nix/store/bbbb-x"})");
+    ASSERT_EQ(copy.dom().at("path"), "/nix/store/bbbb-x");
+    ASSERT_EQ(orig.dom().at("path"), "/AAAA");
+}
+
+TEST(StructuredAttrsCopy, copyOfMutatedDomStillWorks)
+{
+    auto orig = StructuredAttrs::parse(std::string_view{R"({"a":"one"})"});
+    /* Mutable access drops the bytes; the DOM is then the only representation,
+       so a copy has no choice but to duplicate it. */
+    orig.dom()["a"] = "changed";
+
+    auto copy = orig;
+    ASSERT_EQ(copy, orig);
+    ASSERT_EQ(copy.dom().at("a"), "changed");
 }
 
 } // namespace nix

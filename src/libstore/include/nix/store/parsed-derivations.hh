@@ -64,6 +64,54 @@ public:
     }
 
     /**
+     * Copying does NOT copy the DOM when the bytes are still held.
+     *
+     * `domCache` is a cache — it is `mutable` and `dom()` rebuilds it from
+     * `rawEncoded` on demand — so a copy that carries the bytes has the same
+     * value with a cold cache, and is free to leave it cold. Copying it instead
+     * duplicates a `std::map` with a heap node per value, built from a blob that
+     * is 0.6-35 MB on a chunked whole-graph derivation. That is strictly more
+     * expensive than the memcpy of the bytes beside it, and on the hot path it is
+     * pure waste: `resolve()` copies a derivation in order to REWRITE it, and the
+     * rewrite invalidates the DOM immediately (and, since the `rawEncoded` guard
+     * in `rewrite()`, never even consults it).
+     *
+     * Three call sites copy a whole `Derivation` and hence this: `mapInputs`,
+     * `mapOutputs`, and `resolve()`'s `Basic result{...}`.
+     *
+     * When the bytes are GONE the DOM is the only representation left (it was
+     * mutated), so it must be copied as before.
+     *
+     * The move operations are re-defaulted explicitly: declaring a copy
+     * constructor suppresses the implicit ones, and silently turning every move
+     * of this type into a copy would cost far more than this saves.
+     */
+    StructuredAttrs(const StructuredAttrs & other)
+        : domCache(other.rawEncoded ? nlohmann::json::object_t{} : other.domCache)
+        , materialized(other.rawEncoded ? false : other.materialized)
+        , rawEncoded(other.rawEncoded)
+    {
+    }
+
+    StructuredAttrs & operator=(const StructuredAttrs & other)
+    {
+        if (this != &other) {
+            rawEncoded = other.rawEncoded;
+            if (rawEncoded) {
+                domCache.clear();
+                materialized = false;
+            } else {
+                domCache = other.domCache;
+                materialized = other.materialized;
+            }
+        }
+        return *this;
+    }
+
+    StructuredAttrs(StructuredAttrs &&) = default;
+    StructuredAttrs & operator=(StructuredAttrs &&) = default;
+
+    /**
      * The attributes, built from the raw bytes on first access.
      */
     const nlohmann::json::object_t & dom() const

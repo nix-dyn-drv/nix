@@ -67,16 +67,36 @@ StructuredAttrs StructuredAttrs::parse(std::string && encoded)
 void StructuredAttrs::rewrite(const StringMap & rewrites)
 {
     /* The whole point of keeping the bytes: a rewrite is string substitution, so
-       when the DOM was never built there is nothing to dump and nothing to
+       whenever the bytes are still around there is nothing to dump and nothing to
        re-parse. This is the `derivations.cc` "rewrite the JSON AST properly,
-       rather than dump parse round trip" TODO, answered by not having an AST. */
-    if (!materialized && rawEncoded) {
+       rather than dump parse round trip" TODO, answered by not having to use the
+       AST.
+
+       The test is `rawEncoded`, NOT `!materialized`. Per the invariant on that
+       member, the bytes are dropped as soon as the DOM is MUTATED, so their mere
+       presence already means they faithfully encode the current value — a
+       read-only `dom()` materializes the cache but deliberately keeps them. That
+       distinction is the whole ballgame here: `DerivationOptions` reads the DOM
+       through eight read-only `dom()` calls before a derivation is resolved, so
+       under the old `!materialized` test every subsequent rewrite dumped and
+       re-parsed a multi-MB blob whose correct bytes were sitting right there.
+       Measured in the Chromium dispatch tail: nlohmann serializer+lexer frames
+       were 2.11% of parent CPU, against a rewrite chain that this same series of
+       fixes has since cut by ~5.6x — so that share was about to become the
+       visible one.
+
+       The DOM, if a read built one, is stale once the bytes change: drop it and
+       let the next reader rebuild lazily from the rewritten bytes. Callers cannot
+       hold a `dom()` reference across this call, but that was already true — the
+       round-trip below reassigns `domCache` outright. */
+    if (rawEncoded) {
         rawEncoded = rewriteStrings(std::move(*rawEncoded), rewrites);
+        materialized = false;
+        domCache.clear();
         return;
     }
-    /* A built DOM still has to round-trip, which is the case the TODO describes.
-       Left as-is deliberately: rewriting the AST in place is a separate change
-       with its own risk, and after this one the path is cold. */
+    /* Reached only when the DOM was MUTATED and the bytes are therefore gone
+       (e.g. `prepareStructuredAttrs`). Genuinely needs the round-trip. */
     auto jsonS = static_cast<nlohmann::json>(domCache).dump();
     jsonS = rewriteStrings(std::move(jsonS), rewrites);
     domCache = nlohmann::json::parse(jsonS);
@@ -100,10 +120,15 @@ std::optional<StructuredAttrs> StructuredAttrs::tryExtract(StringPairs & env)
 
 std::pair<std::string_view, std::string> StructuredAttrs::unparse() const
 {
-    /* If the DOM was never built, the bytes we hold ARE the value — returning
-       them skips both a DOM build and a serialization. `dom()` is deliberately
-       not called here. */
-    if (!materialized && rawEncoded)
+    /* If we still hold the bytes, they ARE the value — returning them skips a
+       serialization. `dom()` is deliberately not called here.
+
+       Testing `rawEncoded` rather than `!materialized` for the same reason as in
+       `rewrite()` above: the bytes are dropped when the DOM is MUTATED, so their
+       presence alone means they are current. A read-only `dom()` leaves them
+       intact, and under the old test that read cost every later `unparse()` a
+       full re-serialization of a blob it already had verbatim. */
+    if (rawEncoded)
         return {envVarName, *rawEncoded};
     // TODO don't copy the JSON object just to dump it.
     return {envVarName, static_cast<nlohmann::json>(domCache).dump()};
