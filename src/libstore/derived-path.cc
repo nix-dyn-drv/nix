@@ -235,6 +235,7 @@ const StorePath & DerivedPath::getBaseStorePath() const
     return getBaseStorePath_(*this);
 }
 
+
 } // namespace nix
 
 namespace nlohmann {

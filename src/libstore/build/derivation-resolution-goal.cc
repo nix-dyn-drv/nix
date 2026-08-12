@@ -110,7 +110,7 @@ Goal::Co DerivationResolutionGoal::resolveDerivation()
         auto attempt = tryResolve(
             fullDrv,
             worker.store,
-            [&](ref<const SingleDerivedPath> inputDrvPath, const std::string & outputName) -> std::optional<StorePath> {
+            [&](const ref<const SingleDerivedPath> & inputDrvPath, const std::string & outputName) -> std::optional<StorePath> {
                 auto mGoal = get(inputGoals, SingleDerivedPath::Built{inputDrvPath, outputName});
                 if (!mGoal)
                     return std::nullopt;

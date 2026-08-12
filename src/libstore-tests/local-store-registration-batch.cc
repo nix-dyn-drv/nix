@@ -178,11 +178,11 @@ TEST(LocalStoreRegistrationBatch, severalPreparedCommandsMatchOrdinaryRegistrati
         4000);
 
     Derivation derivation{
-        .outputs = {{"out", DerivationOutput{DerivationOutput::Deferred{}}}},
+        .name = "batch-derivation",
+        .outputs = {{"out", {.output = DerivationOutput{DerivationOutput::Deferred{}}}}},
         .platform = "x86_64-linux",
         .builder = "/bin/sh",
-        .env = {{"out", ""}},
-        .name = "batch-derivation",
+        .env = {{"out", {.value = ""}}},
     };
     fillInOutputPaths(derivation, *ordinary.store);
     auto derivationContents = unparse(derivation, *ordinary.store);

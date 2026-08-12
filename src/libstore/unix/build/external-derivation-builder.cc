@@ -44,7 +44,7 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
 
     void startChild() override
     {
-        if (drvOptions.getRequiredSystemFeatures(drv).count("recursive-nix"))
+        if (drv.getRequiredSystemFeatures().count("recursive-nix"))
             throw Error("'recursive-nix' is not supported yet by external derivation builders");
 
         if (!externalBuilder.socket.empty()) {

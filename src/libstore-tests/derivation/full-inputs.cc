@@ -5,8 +5,6 @@
 
 namespace nix {
 
-using namespace derivation;
-
 /**
  * `fromSet` and `toSet` must be mutually inverse, in particular for
  * dynamic derivation inputs with more than one layer of
@@ -37,7 +35,7 @@ TEST(FullInputs, fromSetRoundTripsDeeplyDynamicInputs)
         depth3,
     };
 
-    auto fullInputs = FullInputs::fromSet(inputs);
+    auto fullInputs = derivation::FullInputs::fromSet(inputs);
 
     /* The innermost output level must end up nearest the root:
        map[root].childMap["a"].childMap["b"].value = {"c"} */
@@ -50,7 +48,7 @@ TEST(FullInputs, fromSetRoundTripsDeeplyDynamicInputs)
     EXPECT_TRUE(bNode.childMap.empty());
 
     EXPECT_EQ(fullInputs.toSet(), inputs);
-    EXPECT_EQ(FullInputs::fromSet(fullInputs.toSet()), fullInputs);
+    EXPECT_EQ(derivation::FullInputs::fromSet(fullInputs.toSet()), fullInputs);
 }
 
 } // namespace nix

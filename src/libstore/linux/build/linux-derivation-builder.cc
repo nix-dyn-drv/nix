@@ -335,8 +335,7 @@ gid_t ChrootLinuxDerivationBuilder::sandboxGid()
 
 std::unique_ptr<UserLock> ChrootLinuxDerivationBuilder::getBuildUser()
 {
-    return acquireUserLock(
-        settings.nixStateDir, store.config->getLocalSettings(), drvOptions.useUidRange(drv) ? 65536 : 1, true);
+    return acquireUserLock(settings.nixStateDir, store.config->getLocalSettings(), drv.useUidRange() ? 65536 : 1, true);
 }
 
 void ChrootLinuxDerivationBuilder::prepareUser()
@@ -858,7 +857,7 @@ void ChrootLinuxDerivationBuilder::enterChroot()
     }
 
     /* Make /etc unwritable */
-    if (!drvOptions.useUidRange(drv))
+    if (!drv.useUidRange())
         chmod(chrootRootDir / "etc", 0555);
 
     /* Unshare this mount namespace. This is necessary because
@@ -1056,7 +1055,7 @@ void ChrootLinuxDerivationBuilder::addLaunchSpecFields(launchSpec::Writer & spec
         pathExists("/dev/pts/ptmx") && !pathExists(chrootRootDir / "dev" / "ptmx") && !paths.count("/dev/pts") ? 1 : 0);
     spec.setU64(Field::UnshareCgroup, cgroup ? 1 : 0);
     spec.setU64(Field::SyncReadFd, userNamespaceSync.readSide.get());
-    spec.setU64(Field::MakeEtcReadOnly, drvOptions.useUidRange(drv) ? 0 : 1);
+    spec.setU64(Field::MakeEtcReadOnly, drv.useUidRange() ? 0 : 1);
 }
 
 void ChrootLinuxDerivationBuilder::setUser()

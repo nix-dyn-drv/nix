@@ -96,7 +96,7 @@ static std::pair<Derivation, StorePath> resolveDerivation(
         auto resolvedDrv = tryResolve(
             drv,
             store,
-            [&](ref<const SingleDerivedPath> depDrvPath,
+            [&](const ref<const SingleDerivedPath> & depDrvPath,
                 const std::string & depOutputName) -> std::optional<StorePath> {
                 auto concreteDrvPath =
                     resolveSingleDerivedPath(store, *depDrvPath, evalStore_, queryRealisation, cache, resCache);

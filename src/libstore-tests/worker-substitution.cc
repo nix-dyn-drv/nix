@@ -180,15 +180,16 @@ TEST_F(WorkerSubstitutionTest, floatingDerivationOutput)
     EnableExperimentalFeature enableCA{"ca-derivations"};
 
     // Create a CA floating output derivation
-    Derivation drv;
-    drv.name = "test-ca-drv";
-    drv.outputs = {
-        {
-            "out",
-            DerivationOutput{DerivationOutput::CAFloating{
-                .method = ContentAddressMethod::Raw::NixArchive,
-                .hashAlgo = HashAlgorithm::SHA256,
-            }},
+    Derivation drv{
+        .name = "test-ca-drv",
+        .outputs{
+            {
+                "out",
+                {.output = DerivationOutput{DerivationOutput::CAFloating{
+                     .method = ContentAddressMethod::Raw::NixArchive,
+                     .hashAlgo = HashAlgorithm::SHA256,
+                 }}},
+            },
         },
     };
 
@@ -279,10 +280,10 @@ TEST_F(WorkerSubstitutionTest, floatingDerivationOutputWithDepDrv)
     depDrv.outputs = {
         {
             "out",
-            DerivationOutput{DerivationOutput::CAFloating{
-                .method = ContentAddressMethod::Raw::NixArchive,
-                .hashAlgo = HashAlgorithm::SHA256,
-            }},
+            {.output = DerivationOutput{DerivationOutput::CAFloating{
+                 .method = ContentAddressMethod::Raw::NixArchive,
+                 .hashAlgo = HashAlgorithm::SHA256,
+             }}},
         },
     };
 
@@ -319,13 +320,14 @@ TEST_F(WorkerSubstitutionTest, floatingDerivationOutputWithDepDrv)
 
     // Create the root CA floating derivation that depends on depDrv
     Derivation rootDrv{
+        .name = "root-drv",
         .outputs{
             {
                 "out",
-                DerivationOutput{DerivationOutput::CAFloating{
-                    .method = ContentAddressMethod::Raw::NixArchive,
-                    .hashAlgo = HashAlgorithm::SHA256,
-                }},
+                {.output = DerivationOutput{DerivationOutput::CAFloating{
+                     .method = ContentAddressMethod::Raw::NixArchive,
+                     .hashAlgo = HashAlgorithm::SHA256,
+                 }}},
             },
         },
         // Add the dependency derivation as an input
@@ -335,7 +337,6 @@ TEST_F(WorkerSubstitutionTest, floatingDerivationOutputWithDepDrv)
                 .output = "out",
             },
         },
-        .name = "root-drv",
     };
 
     // Write the root derivation to the destination store
@@ -345,7 +346,7 @@ TEST_F(WorkerSubstitutionTest, floatingDerivationOutputWithDepDrv)
     auto resolvedRootDrv = tryResolve(
         rootDrv,
         *substituter,
-        [&](ref<const SingleDerivedPath> drvPath, const std::string & outputName) -> std::optional<StorePath> {
+        [&](const ref<const SingleDerivedPath> & drvPath, const std::string & outputName) -> std::optional<StorePath> {
             EXPECT_EQ(*drvPath, SingleDerivedPath::Opaque{depDrvPath});
             EXPECT_EQ(outputName, "out");
             return depOutputPath;

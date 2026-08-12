@@ -11,10 +11,12 @@ namespace nix {
 class Store;
 
 namespace derivation {
-template<typename Input>
-struct Options;
+template<typename Input, typename Out>
+struct Derivation;
 struct Output;
 } // namespace derivation
+
+using BasicDerivation = derivation::Derivation<StorePath, derivation::Output>;
 
 /**
  * The `__json` structured attributes of a derivation.
@@ -30,6 +32,13 @@ struct Output;
  * rewrite the JSON AST properly" in `derivations.cc`). Profiled on a real llc
  * trampoline no-op, that was ~65-70% of a 13.3 s run — for derivations whose
  * attributes nothing ever looked at.
+ *
+ * #10760 makes the laziness matter MORE, not less. Once options live in the
+ * derivation proper instead of being dug out of these attributes, the remaining
+ * readers of a chunk derivation's multi-megabyte payload are rare, and a DOM
+ * that is never built never costs anything. `elaborateLegacyOptions` is the one
+ * place that still has to look, and it reaches the attributes through `dom()`
+ * like every other reader.
  */
 struct StructuredAttrs
 {
@@ -180,9 +189,9 @@ public:
 
     nlohmann::json::object_t prepareStructuredAttrs(
         Store & store,
-        const derivation::Options<StorePath> & drvOptions,
+        const BasicDerivation & drv,
         const StorePathSet & inputPaths,
-        const std::map<std::string, derivation::Output> & outputs) const;
+        const StringSet & outputNames) const;
 
     /**
      * As a convenience to bash scripts, write a shell file that

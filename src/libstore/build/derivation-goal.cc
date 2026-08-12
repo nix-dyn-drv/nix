@@ -1,4 +1,5 @@
 #include "nix/store/build/derivation-goal.hh"
+#include "nix/store/worker-settings.hh"
 #include "nix/store/build/drv-output-substitution-goal.hh"
 #include "nix/store/build/derivation-building-goal.hh"
 #include "nix/store/build/derivation-resolution-goal.hh"
@@ -49,15 +50,6 @@ Goal::Co DerivationGoal::haveDerivation(bool storeDerivation)
 {
     trace("have derivation");
 
-    auto drvOptions = [&]() -> DerivationOptions<SingleDerivedPath> {
-        try {
-            return derivationOptionsFromStructuredAttrs(worker.store, drv->inputs, drv->env, get(drv->structuredAttrs));
-        } catch (Error & e) {
-            e.addTrace({}, "while parsing derivation '%s'", worker.store.printStorePath(drvPath));
-            throw;
-        }
-    }();
-
     if (!type(*drv).hasKnownOutputPaths())
         experimentalFeatureSettings.require(Xp::CaDerivations);
 
@@ -83,7 +75,7 @@ Goal::Co DerivationGoal::haveDerivation(bool storeDerivation)
         /* We are first going to try to create the invalid output paths
            through substitutes.  If that doesn't work, we'll build
            them. */
-        if (worker.settings.useSubstitutes && drvOptions.substitutesAllowed(worker.settings)) {
+        if (worker.settings.useSubstitutes && drv->options.substitutesAllowed(worker.settings)) {
             if (!checkResult) {
                 DrvOutput id{drvPath, wantedOutput};
                 auto g = worker.makeDrvOutputSubstitutionGoal(id);
@@ -245,42 +237,67 @@ Goal::Co DerivationGoal::haveDerivation(bool storeDerivation)
        derivation carries one `__json` value averaging ~0.6 MB and reaching
        35 MB, and profiling the parent put this single copy at 44% of its CPU —
        every sample landing in `_Rb_tree<string, pair<const string, string>>::
-       _M_copy` beneath this function. */
+       _M_copy` beneath this function.
+
+       Resolving the option fields lives inside the thunk for the same reason:
+       `mapInputs` does not carry them over, so #10760 has to redo them against
+       the same output lookup, and there is no point paying for that either
+       until a building goal actually needs the projection. */
+    auto queryOutput = [&](const StorePath & depDrvPath, const std::string & outputName) -> StorePath {
+        auto outMap = [&] {
+            for (auto * drvStore : {&worker.evalStore, &worker.store})
+                if (drvStore->isValidPath(depDrvPath))
+                    return worker.store.queryDerivationOutputMap(depDrvPath, drvStore);
+            assert(false);
+        }();
+        auto outMapPath = outMap.find(outputName);
+        if (outMapPath == outMap.end()) {
+            throw Error(
+                "derivation '%s' requires non-existent output '%s' from input derivation '%s'",
+                worker.store.printStorePath(drvPath),
+                outputName,
+                worker.store.printStorePath(depDrvPath));
+        }
+        return outMapPath->second;
+    };
+
     std::optional<ref<const BasicDerivation>> projectedDrv;
     auto resolvedDrv = [&]() -> ref<const BasicDerivation> {
-        if (!projectedDrv)
-            projectedDrv =
-                make_ref<const BasicDerivation>(drv->mapInputs([&](const std::set<SingleDerivedPath> & inputs) {
-                    StorePathSet srcs;
-                    for (auto & input : inputs)
-                        std::visit(
-                            overloaded{
-                                [&](const SingleDerivedPath::Opaque & op) { srcs.insert(op.path); },
-                                [&](const SingleDerivedPath::Built & built) {
-                                    auto depDrvPath = std::visit(
-                                        overloaded{
-                                            [&](const SingleDerivedPath::Opaque & op) { return op.path; },
-                                            [&](const SingleDerivedPath::Built &) -> StorePath { std::abort(); }},
-                                        built.drvPath->raw());
-                                    auto outMap = [&] {
-                                        for (auto * drvStore : {&worker.evalStore, &worker.store})
-                                            if (drvStore->isValidPath(depDrvPath))
-                                                return worker.store.queryDerivationOutputMap(depDrvPath, drvStore);
-                                        assert(false);
-                                    }();
-                                    auto outMapPath = outMap.find(built.output);
-                                    if (outMapPath == outMap.end()) {
-                                        throw Error(
-                                            "derivation '%s' requires non-existent output '%s' from input derivation '%s'",
-                                            worker.store.printStorePath(drvPath),
-                                            built.output,
-                                            worker.store.printStorePath(depDrvPath));
-                                    }
-                                    srcs.insert(outMapPath->second);
-                                }},
-                            input.raw());
-                    return srcs;
-                }));
+        if (!projectedDrv) {
+            auto mut = make_ref<BasicDerivation>(drv->mapInputs([&](const std::set<SingleDerivedPath> & inputs) {
+                StorePathSet srcs;
+                for (auto & input : inputs)
+                    std::visit(
+                        overloaded{
+                            [&](const SingleDerivedPath::Opaque & op) { srcs.insert(op.path); },
+                            [&](const SingleDerivedPath::Built & built) {
+                                auto depDrvPath = std::visit(
+                                    overloaded{
+                                        [&](const SingleDerivedPath::Opaque & op) { return op.path; },
+                                        [&](const SingleDerivedPath::Built &) -> StorePath { std::abort(); }},
+                                    built.drvPath->raw());
+                                srcs.insert(queryOutput(depDrvPath, built.output));
+                            }},
+                        input.raw());
+                return srcs;
+            }));
+
+            if (!tryResolveDerivationOptions(
+                    *drv,
+                    *mut,
+                    [&](const ref<const SingleDerivedPath> & depDrvPath,
+                        const std::string & outputName) -> std::optional<StorePath> {
+                        auto * opaque = std::get_if<SingleDerivedPath::Opaque>(&depDrvPath->raw());
+                        // TODO: handle dynamic derivations properly
+                        if (!opaque)
+                            return std::nullopt;
+                        return queryOutput(opaque->path, outputName);
+                    }))
+                throw Error(
+                    "cannot resolve derivation options of derivation '%s'", worker.store.printStorePath(drvPath));
+
+            projectedDrv = ref<const BasicDerivation>(mut);
+        }
         return *projectedDrv;
     };
 
@@ -442,7 +459,7 @@ std::optional<std::pair<UnkeyedRealisation, PathStatus>> DerivationGoal::checkPa
     std::optional<UnkeyedRealisation> mRealisation;
 
     if (auto * mOutput = get(drv->outputs, wantedOutput)) {
-        if (auto mPath = mOutput->path(worker.store, drv->name, wantedOutput)) {
+        if (auto mPath = mOutput->output.path(worker.store, drv->name, wantedOutput)) {
             mRealisation = UnkeyedRealisation{
                 .outPath = std::move(*mPath),
             };

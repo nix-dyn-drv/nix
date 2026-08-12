@@ -1,17 +1,150 @@
 #pragma once
 ///@file
 
-#include "nix/store/derivations.hh"
+#include "nix/store/derivation/output.hh"
+#include "nix/store/derivation/full-inputs.hh"
 
 #include <boost/unordered/concurrent_flat_map_fwd.hpp>
+
+/**
+ * Whether `unparse` verifies that lowering to the ATerm format round-trips.
+ *
+ * OFF by default, because the check is expensive on exactly the derivations that
+ * can least afford it. It lowers the derivation, ELABORATES the result -- which
+ * re-parses `__json` to recover the options lowering just dropped -- and then
+ * compares two `Derivation`s. That comparison reaches
+ * `StructuredAttrs::operator==`, which is `dom() == other.dom()`, so it also
+ * materialises BOTH DOMs and compares two JSON trees. On a chunked whole-graph
+ * derivation those are 0.6-35 MB each.
+ *
+ * `computeStorePath` -> `infoForDerivation` -> `unparse` runs for every
+ * derivation whose store path is computed, so this is a hot path, not a rare
+ * one. Measured on the whole-graph Chromium dispatch tail (-O3, 180 s @ 499 Hz):
+ * 25.3% of the parent's CPU had `unparse` on the stack, and nlohmann parsing was
+ * 24.0% of that profile against 15.2% on the same branch without this PR.
+ *
+ * What it checks is an invariant of the FORMAT -- whether the parsed fields are
+ * in sync with their legacy environment encoding -- not a property of untrusted
+ * input, so a debug and test-suite guarantee is the right strength for it.
+ * Defined in the header rather than the .cc so the tests that exercise it agree
+ * with the library about whether it is compiled in.
+ */
+#ifndef NIX_CHECK_ATERM_ROUNDTRIP
+#  define NIX_CHECK_ATERM_ROUNDTRIP 0
+#endif
 
 namespace nix {
 
 class Store;
 struct Source;
 struct Sink;
+struct SingleDerivedPath;
 
 namespace derivation {
+
+template<typename Input, typename Out>
+struct Derivation;
+using Full = Derivation<SingleDerivedPath, Output>;
+using Basic = Derivation<StorePath, Output>;
+
+/**
+ * The element type corresponding to an ATerm inputs container: what the
+ * inputs elaborate to.
+ */
+template<typename Inputs>
+struct InputsElement;
+
+template<>
+struct InputsElement<FullInputs>
+{
+    using type = SingleDerivedPath;
+};
+
+template<>
+struct InputsElement<StorePathSet>
+{
+    using type = StorePath;
+};
+
+/**
+ * A derivation in the shape of the ATerm format.
+ *
+ * This corresponds closely to the on-disk `.drv` format: inputs are
+ * split into sources and derivations, and the environment is kept
+ * verbatim — including the legacy encodings of the various `Derivation`
+ * options, and the `__json` encoding of structured attributes.
+ *
+ * It is a *lossy projection* of `Derivation`: `lower` simply drops the
+ * parsed options and structured attributes, keeping only the raw
+ * environment. Faithfulness is checked by round-tripping: a
+ * `Derivation` is representable in the ATerm format iff
+ * `lower(drv).elaborate(store) == drv`, i.e. iff its parsed fields are
+ * in sync with their environment-variable encoding. Derivations whose
+ * options are specified directly (e.g. via newer formats like JSON)
+ * without the legacy environment encoding are not ATerm-representable.
+ */
+template<typename Inputs = FullInputs, typename Out = Output>
+struct ATermT
+{
+    /**
+     * The derivation type this elaborates to.
+     */
+    using Elaborated = Derivation<typename InputsElement<Inputs>::type, Output>;
+
+    Outputs<Out> outputs;
+    Inputs inputs;
+    std::string platform;
+    std::string builder;
+    Strings args;
+    /**
+     * Verbatim, including any legacy option-encoding variables and the
+     * `__json` structured-attributes encoding.
+     */
+    StringPairs env;
+
+    bool operator==(const ATermT &) const = default;
+
+    /**
+     * Parse the textual ATerm format.
+     */
+    static ATermT parse(
+        const StoreDirConfig & store,
+        std::string && s,
+        std::string_view name,
+        const ExperimentalFeatureSettings & xpSettings = experimentalFeatureSettings);
+
+    /**
+     * Print to the textual ATerm format.
+     *
+     * @param name The derivation name (not part of the format proper);
+     * needed to compute fixed-output paths.
+     */
+    std::string to_string(const StoreDirConfig & store, std::string_view name) const;
+
+    /**
+     * Parse the legacy environment-variable encodings (structured
+     * attributes, derivation options) into a full `Derivation`.
+     *
+     * @param name The derivation name (not part of the format proper;
+     * it comes from the store path / file name).
+     */
+    Elaborated elaborate(
+        const StoreDirConfig & store,
+        std::string_view name,
+        const ExperimentalFeatureSettings & xpSettings = experimentalFeatureSettings) const;
+
+    /**
+     * Project a `Derivation` down to its ATerm shape.
+     *
+     * This is lossy: the parsed options are dropped, and the structured
+     * attributes are re-encoded as the `__json` environment variable.
+     * See the struct doc for how faithfulness is ensured regardless.
+     */
+    static ATermT lower(const Elaborated & drv);
+};
+
+using ATerm = ATermT<>;
+using BasicATerm = ATermT<StorePathSet>;
 
 /**
  * Print a derivation.
@@ -135,8 +268,16 @@ std::optional<Hash> hashModulo(Store & store, const Full & drv);
  */
 Hash hashModulo(Store & store, const Basic & drv);
 
-Source & read(Source & in, const StoreDirConfig & store, Basic & drv, std::string_view name);
-void write(Sink & out, const StoreDirConfig & store, const Basic & drv);
+/**
+ * Wire protocol serialization of basic derivations, which also uses the
+ * legacy ATerm-style representation.
+ */
+Source & read(Source & in, const StoreDirConfig & store, BasicATerm & drv, std::string_view name);
+/**
+ * @param name The derivation name (not part of the format proper);
+ * needed to compute fixed-output paths.
+ */
+void write(Sink & out, const StoreDirConfig & store, const BasicATerm & drv, std::string_view name);
 
 } // namespace derivation
 

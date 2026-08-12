@@ -96,15 +96,15 @@ TEST_F(RegistrationBrokerIPCTest, accepted_derivation_is_immediately_queryable_b
     config->injectRegistrationBrokerEndpoint(ep);
     auto writeBack = make_ref<WriteBackLocalStore>(config);
     Derivation derivation{
+        .name = "same-client-derivation",
         .outputs =
             {{"out",
-              DerivationOutput{DerivationOutput::CAFloating{
-                  .method = ContentAddressMethod::Raw::NixArchive,
-                  .hashAlgo = HashAlgorithm::SHA256,
-              }}}},
+              {.output = DerivationOutput{DerivationOutput::CAFloating{
+                   .method = ContentAddressMethod::Raw::NixArchive,
+                   .hashAlgo = HashAlgorithm::SHA256,
+               }}}}},
         .platform = "x86_64-linux",
         .builder = "/bin/sh",
-        .name = "same-client-derivation",
     };
 
     auto drvPath = writeBack->writeDerivation(derivation);
