@@ -286,15 +286,31 @@ void Derivation<Inputs, Out>::applyRewrites(const StringMap & rewrites)
     for (auto & rewrite : rewrites)
         debug("rewriting %s as %s", rewrite.first, rewrite.second);
 
-    builder = rewriteStrings(builder, rewrites);
+    /* `rewriteStrings` takes its subject BY VALUE, so passing an lvalue copies the
+       whole string on the way in -- even when nothing matches and the subject comes
+       straight back out. That was one full copy per builder, per arg, and per env key
+       AND value on every derivation resolve. Move instead: each of these is either
+       overwritten with the result or (for `env`) rebuilt below, so the original is
+       dead either way.
+
+       Moving out of `env` while iterating it is safe here because the map is replaced
+       wholesale at the end and never read again, and the sole caller
+       (`resolve()`, below) applies this to a local `Basic` that it discards if
+       anything throws.
+
+       Matters most for plain-env derivations, where the whole environment lives in
+       these strings; a `__structuredAttrs` derivation keeps its bulk in
+       `structuredAttrs`, whose `rewrite()` already moves. */
+    builder = rewriteStrings(std::move(builder), rewrites);
     for (auto & arg : args)
-        arg = rewriteStrings(arg, rewrites);
+        arg = rewriteStrings(std::move(arg), rewrites);
 
     StringPairs newEnv;
     for (auto & envVar : env) {
+        /* The key is const in the map, so it still has to be copied. */
         auto envName = rewriteStrings(envVar.first, rewrites);
-        auto envValue = rewriteStrings(envVar.second, rewrites);
-        newEnv.emplace(envName, envValue);
+        auto envValue = rewriteStrings(std::move(envVar.second), rewrites);
+        newEnv.emplace(std::move(envName), std::move(envValue));
     }
     env = std::move(newEnv);
 

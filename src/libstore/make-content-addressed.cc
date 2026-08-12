@@ -36,7 +36,10 @@ std::map<StorePath, StorePath> makeContentAddressed(Store & srcStore, Store & ds
             }
         }
 
-        sink.s = rewriteStrings(sink.s, rewrites);
+        /* `sink.s` is the entire serialised NAR of the path being rewritten, so passing
+           it as an lvalue to a by-value parameter copied the whole thing. It is
+           overwritten by the result anyway, so move it in. */
+        sink.s = rewriteStrings(std::move(sink.s), rewrites);
 
         HashModuloSink hashModuloSink(HashAlgorithm::SHA256, oldHashPart);
         hashModuloSink(sink.s);

@@ -78,7 +78,8 @@ void RewritingSink::operator()(std::string_view data)
     std::string s(prev);
     s.append(data);
 
-    s = rewriteStrings(s, rewrites, &matches, pos);
+    /* By-value parameter: passing an lvalue copied this buffer on every sink chunk. */
+    s = rewriteStrings(std::move(s), rewrites, &matches, pos);
 
     prev = s.size() < maxRewriteSize ? s
            : maxRewriteSize == 0     ? ""
