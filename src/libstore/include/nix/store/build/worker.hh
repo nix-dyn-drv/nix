@@ -326,6 +326,21 @@ public:
     makeDerivationBuildingGoal(const StorePath & drvPath, ref<const BasicDerivation> drv, BuildMode buildMode);
 
     /**
+     * As above, but the derivation is passed as a thunk that is only forced if
+     * a goal for `drvPath` does not already exist.
+     *
+     * These goals are keyed on `drvPath` alone, while the `DerivationGoal`s that
+     * ask for them exist per (drvPath, output). Callers that have to *build* the
+     * `BasicDerivation` to make the call therefore did that work once per
+     * output and threw all but one away — and projecting a derivation copies its
+     * whole `env`, which at graph scale is megabytes.
+     */
+    std::shared_ptr<DerivationBuildingGoal> makeDerivationBuildingGoal(
+        const StorePath & drvPath,
+        const std::function<ref<const BasicDerivation>()> & mkDrv,
+        BuildMode buildMode);
+
+    /**
      * @ref PathSubstitutionGoal "path substitution goal"
      */
     std::shared_ptr<PathSubstitutionGoal> makePathSubstitutionGoal(

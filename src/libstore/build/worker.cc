@@ -132,6 +132,18 @@ Worker::makeDerivationBuildingGoal(const StorePath & drvPath, ref<const BasicDer
     return initGoalIfNeeded(derivationBuildingGoals[drvPath], drvPath, std::move(drv), *this, buildMode);
 }
 
+std::shared_ptr<DerivationBuildingGoal> Worker::makeDerivationBuildingGoal(
+    const StorePath & drvPath, const std::function<ref<const BasicDerivation>()> & mkDrv, BuildMode buildMode)
+{
+    /* Look the slot up before forcing the thunk: `initGoalIfNeeded` discards its
+       arguments when a goal already exists, and producing that argument costs a
+       deep copy of the derivation's `env`. */
+    auto & slot = derivationBuildingGoals[drvPath];
+    if (auto goal = slot.lock())
+        return goal;
+    return initGoalIfNeeded(slot, drvPath, mkDrv(), *this, buildMode);
+}
+
 std::shared_ptr<PathSubstitutionGoal>
 Worker::makePathSubstitutionGoal(const StorePath & path, RepairFlag repair, std::optional<ContentAddress> ca)
 {
