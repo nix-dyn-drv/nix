@@ -95,6 +95,15 @@ enum class Field : uint32_t {
     UnshareCgroup,  ///< u64: nonzero to unshare the cgroup namespace before pivoting
     MakeEtcReadOnly, ///< u64: nonzero to chmod /etc 0555 once it is populated
 
+    /* 7b-2a: sandbox state that must cross the exec boundary once the pre-exec
+       child stops running libstore code. All absent => the child applied them
+       before exec (the pre-7b-2a layout); the helper skips what it does not
+       find. */
+
+    SeccompBpf,       ///< bytes: pre-compiled BPF program (seccomp_export_bpf), 8-byte insns
+    NoNewPrivs,       ///< u64: nonzero to set PR_SET_NO_NEW_PRIVS before installing the filter
+    PersonalityFlags, ///< u64: bit0 PER_LINUX32, bit1 UNAME26, bit2 ADDR_NO_RANDOMIZE — decided daemon-side
+
     Count, ///< not a field
 };
 

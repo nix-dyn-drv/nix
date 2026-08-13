@@ -88,10 +88,13 @@
 #include <grp.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/personality.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 
 namespace {
 
@@ -602,6 +605,52 @@ int main(int argc, char ** argv)
        registerOutputs rejects group-writable outputs as defence in depth. */
     if (auto mask = spec.getU64(Field::Umask))
         umask(static_cast<mode_t>(*mask));
+
+    /* Personality / NO_NEW_PRIVS / seccomp (7b-2a): DECIDED daemon-side and
+       carried as flags plus a pre-compiled BPF program, INSTALLED here with
+       bare syscalls — this binary links libc alone, which is exactly why the
+       compile cannot happen here. Placement restores the classic ordering
+       (after pivot_root, before the credentials drop). Installing the filter
+       without NO_NEW_PRIVS relies on the ambient CAP_SYS_ADMIN we still hold
+       from the user namespace, mirroring libseccomp's CTL_NNP=0 load. All
+       three fields absent => an old daemon applied them before exec. */
+    if (auto pers = spec.getU64(Field::PersonalityFlags)) {
+        if (*pers & 1) {
+            errno = 0;
+            if (personality(PER_LINUX32) == -1)
+                fail("cannot set 32-bit personality", exitSetupFailed);
+        }
+        if (*pers & 2) {
+            int cur = personality(0xffffffff);
+            if (cur != -1)
+                personality(cur | 0x0020000 /* UNAME26 */);
+        }
+        if (*pers & 4) {
+            int cur = personality(0xffffffff);
+            if (cur != -1)
+                personality(cur | ADDR_NO_RANDOMIZE);
+        }
+    }
+
+    if (spec.getU64(Field::NoNewPrivs).value_or(0)) {
+        errno = 0;
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1)
+            fail("cannot set PR_SET_NO_NEW_PRIVS", exitSetupFailed);
+    }
+
+    if (auto bpf = spec.getString(Field::SeccompBpf)) {
+        if (bpf->empty() || bpf->size() % sizeof(struct sock_filter) != 0)
+            fail("launch spec has a malformed seccomp program", exitBadSpec);
+        struct sock_fprog prog;
+        prog.len = static_cast<unsigned short>(bpf->size() / sizeof(struct sock_filter));
+        /* The kernel copies the program out of user memory; it does not
+           require the pointer to be aligned, so the arena bytes are usable
+           in place. */
+        prog.filter = reinterpret_cast<struct sock_filter *>(const_cast<char *>(bpf->data()));
+        errno = 0;
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == -1)
+            fail("cannot install the seccomp filter", exitSetupFailed);
+    }
 
     errno = 0;
     if (!dropPrivileges(spec))

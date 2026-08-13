@@ -12,6 +12,7 @@
 #include "nix/util/linux-namespaces.hh"
 #include "nix/util/file-system-at.hh"
 #include "nix/util/logging.hh"
+#include "nix/util/current-process.hh"
 #include "nix/util/serialise.hh"
 #include "nix/store/build/child.hh"
 #include "nix/store/build/sandbox-mount.hh"
@@ -32,6 +33,7 @@
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
+#include <sys/utsname.h>
 #include <grp.h>
 #include <linux/capability.h>
 
@@ -81,18 +83,25 @@ namespace nix {
 
 static void raiseAmbientCaps();
 
-void setupSeccomp(const LocalSettings & localSettings)
-{
-    if (!localSettings.filterSyscalls)
-        return;
-
 #if HAVE_SECCOMP
+/* Build the syscall filter and return the live context; the caller releases
+   it. Split out of `setupSeccomp` so the same rules can either be LOADED in
+   place (the forked-child path) or EXPORTED as BPF bytes for the launch
+   helper to install with a bare prctl (7b-2a): once the pre-exec child
+   shares the daemon's heap (7b-2b), libseccomp's ~20 allocations on this
+   path become deadlock hazards, so the compile must happen daemon-side. */
+static scmp_filter_ctx buildSeccompFilter(const LocalSettings & localSettings)
+{
     scmp_filter_ctx ctx;
 
     if (!(ctx = seccomp_init(SCMP_ACT_ALLOW)))
         throw SysError("unable to initialize seccomp mode 2");
 
-    Finally cleanup([&]() { seccomp_release(ctx); });
+    bool built = false;
+    Finally cleanup([&]() {
+        if (!built)
+            seccomp_release(ctx);
+    });
 
     constexpr std::string_view nativeSystem = NIX_LOCAL_SYSTEM;
 
@@ -174,8 +183,63 @@ void setupSeccomp(const LocalSettings & localSettings)
     if (seccomp_attr_set(ctx, SCMP_FLTATR_CTL_NNP, localSettings.allowNewPrivileges ? 0 : 1) != 0)
         throw SysError("unable to set 'no new privileges' seccomp attribute");
 
+    built = true;
+    return ctx;
+}
+#endif
+
+void setupSeccomp(const LocalSettings & localSettings)
+{
+    if (!localSettings.filterSyscalls)
+        return;
+
+#if HAVE_SECCOMP
+    auto ctx = buildSeccompFilter(localSettings);
+    Finally cleanup([&]() { seccomp_release(ctx); });
+
     if (seccomp_load(ctx) != 0)
         throw SysError("unable to load seccomp BPF program");
+#else
+    throw Error(
+        "seccomp is not supported on this platform; "
+        "you can bypass this error by setting the option 'filter-syscalls' to false, but note that untrusted builds can then create setuid binaries!");
+#endif
+}
+
+/* The same filter as raw BPF bytes, for the launch spec (7b-2a). Cached: the
+   inputs are per-daemon constants, and the compile is exactly the libseccomp
+   allocation work the helper path exists to keep out of the launch window. */
+static std::string exportSeccompBpf(const LocalSettings & localSettings)
+{
+    if (!localSettings.filterSyscalls)
+        return {};
+
+#if HAVE_SECCOMP
+    static const std::string cached = [&]() -> std::string {
+        auto ctx = buildSeccompFilter(localSettings);
+        Finally cleanup([&]() { seccomp_release(ctx); });
+
+        AutoCloseFD fd{(int) memfd_create("nix-seccomp-bpf", MFD_CLOEXEC)};
+        if (!fd)
+            throw SysError("creating memfd for the seccomp BPF export");
+        if (seccomp_export_bpf(ctx, fd.get()) != 0)
+            throw SysError("exporting the seccomp BPF program");
+        if (lseek(fd.get(), 0, SEEK_SET) == -1)
+            throw SysError("rewinding the seccomp BPF export");
+        std::string bytes;
+        char buf[4096];
+        ssize_t n;
+        while ((n = ::read(fd.get(), buf, sizeof(buf))) > 0)
+            bytes.append(buf, n);
+        if (n < 0)
+            throw SysError("reading the seccomp BPF export");
+        /* A BPF program is an array of 8-byte instructions; anything else
+           means the export API changed under us. */
+        if (bytes.empty() || bytes.size() % 8 != 0)
+            throw Error("seccomp BPF export has unexpected size %d", bytes.size());
+        return bytes;
+    }();
+    return cached;
 #else
     throw Error(
         "seccomp is not supported on this platform; "
@@ -511,18 +575,45 @@ void ChrootLinuxDerivationBuilder::startChild()
                         if (prctl(PR_SET_PDEATHSIG, SIGKILL) == -1)
                             throw SysError("setting death signal");
                     }
-                    commonChildInit();
+                    /* commonChildInit minus the logger (7b-2a): `logger =
+                       makeSimpleLogger().release()` is a heap allocation and a
+                       write to a global, both of which become daemon-clobbering
+                       hazards once 7b-2b makes this body share the daemon's
+                       address space. The launch path reports through raw fds
+                       and never logs, so it never needed one. */
+                    restoreProcessContext(false);
+                    if (setsid() == -1)
+                        throw SysError("creating a new session");
+                    if (dup2(STDERR_FILENO, STDOUT_FILENO) == -1)
+                        throw SysError("cannot dup stderr into stdout");
+                    {
+                        int fdDevNull = open("/dev/null", O_RDWR | O_CLOEXEC);
+                        if (fdDevNull == -1)
+                            throw SysError("cannot open '/dev/null'");
+                        if (dup2(fdDevNull, STDIN_FILENO) == -1)
+                            throw SysError("cannot dup null device into stdin");
+                        close(fdDevNull);
+                    }
 
-                        /* Seccomp, NO_NEW_PRIVS, landlock and personality all survive
-                           execve, so they stay here rather than crossing the spec --- the
-                           helper links libc alone and could not install a BPF program
-                           anyway. Note the ordering difference this creates: today they
-                           are applied *after* pivot_root, and here they are applied
-                           before the helper mounts anything. The filter permits mount,
-                           pivot_root and setuid, so the setup still runs; if it ever
-                           stops permitting them, this call has to move into the helper
-                           with the program carried as bytes. */
-                        LinuxDerivationBuilder::enterChroot();
+                        /* Seccomp, NO_NEW_PRIVS and personality used to be
+                           applied HERE, surviving the execve (7a's design; the
+                           helper links libc alone and cannot run libseccomp).
+                           7b-2a activates the escape hatch that comment
+                           described: the daemon pre-compiles the BPF and the
+                           helper installs it with a bare prctl, restoring the
+                           classic post-pivot ordering. Landlock is the one
+                           piece still applied pre-exec — it allocates, so it
+                           BLOCKS 7b-2b until ported (it is DO_LANDLOCK-gated
+                           and off in this build). */
+#if DO_LANDLOCK
+                        try {
+                            setupLandlock();
+                        } catch (SysError & e) {
+                            if (e.errNo != EPERM)
+                                throw;
+                            warn("setting up landlock: %s", e.message());
+                        }
+#endif
 
                         /* Both fds must survive the exec: the spec to be mapped, and the
                            sync pipe so the helper can block until the parent has written
@@ -1056,6 +1147,33 @@ void ChrootLinuxDerivationBuilder::addLaunchSpecFields(launchSpec::Writer & spec
     spec.setU64(Field::UnshareCgroup, cgroup ? 1 : 0);
     spec.setU64(Field::SyncReadFd, userNamespaceSync.readSide.get());
     spec.setU64(Field::MakeEtcReadOnly, drv.useUidRange() ? 0 : 1);
+
+    /* 7b-2a: seccomp, NO_NEW_PRIVS and personality used to be applied by the
+       pre-exec child (surviving the execve); they now cross via the spec so
+       the child body can stop running libstore code before 7b-2b shares the
+       daemon's heap. The DECISIONS stay daemon-side — they need
+       NIX_LOCAL_SYSTEM, utsname and libseccomp — the helper only issues raw
+       prctl/personality calls. */
+    {
+        uint64_t pers = 1 << 2; /* ADDR_NO_RANDOMIZE: unconditional, as in setPersonality */
+        struct utsname utsbuf;
+        uname(&utsbuf);
+        constexpr std::string_view localSystem = NIX_LOCAL_SYSTEM;
+        if ((drv.platform == "i686-linux"
+             && (localSystem == "x86_64-linux"
+                 || (!strcmp(utsbuf.sysname, "Linux") && !strcmp(utsbuf.machine, "x86_64"))))
+            || drv.platform == "armv7l-linux" || drv.platform == "armv6l-linux" || drv.platform == "armv5tel-linux")
+            pers |= 1 << 0; /* PER_LINUX32 */
+        if ((drv.platform == "i686-linux" || drv.platform == "x86_64-linux") && localSettings.impersonateLinux26)
+            pers |= 1 << 1; /* UNAME26 */
+        spec.setU64(Field::PersonalityFlags, pers);
+
+        spec.setU64(Field::NoNewPrivs, localSettings.allowNewPrivileges ? 0 : 1);
+
+        auto bpf = exportSeccompBpf(localSettings);
+        if (!bpf.empty())
+            spec.setString(Field::SeccompBpf, bpf);
+    }
 }
 
 void ChrootLinuxDerivationBuilder::setUser()
