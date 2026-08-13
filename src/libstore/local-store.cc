@@ -166,8 +166,23 @@ LocalStore::LocalStore(ref<const Config> config, LocalStoreDatabaseAccess databa
     createDirs(dbDir);
 
     if (databaseAccess == LocalStoreDatabaseAccess::Ordinary && !config->readOnly) {
-        writeBackModeLock = openLockFile(dbDir / "write-back-mode.lock", true);
-        if (!lockFile(writeBackModeLock.get(), ltRead, false))
+        /* A store directory we have no permission to write to cannot be
+           opened for writing at all, and the caller is about to find that
+           out with a much more helpful message (see the trace added around
+           the database open below). Taking this lock first would replace
+           that diagnosis with "opening lock file ...: Permission denied",
+           which is what tests/functional/read-only-store.sh caught. Only
+           permission errors are tolerated; anything else still throws. */
+        bool canLock = true;
+        try {
+            writeBackModeLock = openLockFile(dbDir / "write-back-mode.lock", true);
+        } catch (SystemError & e) {
+            if (!e.is(std::errc::permission_denied) && !e.is(std::errc::operation_not_permitted))
+                throw;
+            debug("cannot check for a local-writeback daemon epoch: %s", e.msg());
+            canLock = false;
+        }
+        if (canLock && !lockFile(writeBackModeLock.get(), ltRead, false))
             throw Error(
                 "cannot open the ordinary local store while a local-writeback daemon epoch is active");
     }
