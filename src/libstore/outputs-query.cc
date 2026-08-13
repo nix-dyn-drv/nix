@@ -3,6 +3,7 @@
 #include "nix/store/realisation.hh"
 #include "nix/util/util.hh"
 #include "nix/util/environment-variables.hh"
+#include "nix/store/proto-counters.hh"
 
 #include <boost/unordered/unordered_flat_map.hpp>
 
@@ -111,6 +112,7 @@ static ResolveEntry resolveDerivation(
     ResolveCache & cache,
     RealisationCache & resCache)
 {
+    NIX_PROTO_COUNT(resCacheLook);
     auto it = cache.find(drvPath);
     if (it != cache.end())
         return it->second;
@@ -130,6 +132,7 @@ static ResolveEntry resolveDerivation(
         auto & shared = protoBuildScopedResolveCache();
         auto sit = shared.find(drvPath);
         if (sit != shared.end()) {
+            NIX_PROTO_COUNT(resCacheHit);
             cache.emplace(drvPath, sit->second);
             return sit->second;
         }
@@ -170,8 +173,10 @@ static ResolveEntry resolveDerivation(
        `!drv.shouldResolve()` as in the original port — `drv` was just moved
        into `result`, which is exactly the moved-from hazard the `shareable`
        flag above exists to avoid. */
-    if (protoResolveCacheEnabled() && shareable)
+    if (protoResolveCacheEnabled() && shareable) {
+        NIX_PROTO_COUNT(resCacheIns);
         protoBuildScopedResolveCache().emplace(drvPath, result);
+    }
     return result;
 }
 

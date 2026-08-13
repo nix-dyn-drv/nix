@@ -1227,10 +1227,14 @@ static Derivation readDerivationCommon(Store & store, const StorePath & drvPath,
        d2dc977c4. */
     static const bool drvCacheOn = getEnv("NIX_PROTO_DRV_CACHE").value_or("") == "1";
     static thread_local std::unordered_map<StorePath, Derivation> drvCache;
+    if (!requireValidPath)
+        NIX_PROTO_COUNT(drvInvalidRead);
     if (drvCacheOn && !requireValidPath) {
         auto it = drvCache.find(drvPath);
-        if (it != drvCache.end())
+        if (it != drvCache.end()) {
+            NIX_PROTO_COUNT(drvInvalidHit);
             return it->second;
+        }
     }
 
     auto accessor = store.requireStoreObjectAccessor(drvPath, requireValidPath);
@@ -1242,8 +1246,10 @@ static Derivation readDerivationCommon(Store & store, const StorePath & drvPath,
             throw FormatError("file is empty (possible filesystem corruption)");
 
         auto drv = derivation::parse(store, std::move(contents), Derivation::nameFromPath(drvPath));
-        if (drvCacheOn && !requireValidPath)
+        if (drvCacheOn && !requireValidPath) {
+            NIX_PROTO_COUNT(drvInvalidIns);
             drvCache.emplace(drvPath, drv);
+        }
         return drv;
     } catch (FormatError & e) {
         throw Error("error parsing derivation '%s': %s", store.printStorePath(drvPath), e.message());

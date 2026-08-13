@@ -37,6 +37,15 @@ struct ProtoCounters
     std::atomic<uint64_t> seededOnWrite{0};      ///< paths pre-inserted into the cache at registration
     std::atomic<uint64_t> registerCalls{0};      ///< commitPreparedRegistrationCommands calls
     std::atomic<uint64_t> registerNs{0};         ///< ...total time in them (fsync-metadata lands here)
+    /* Reachability counters for the two scale-scoped caches: "flat" alone
+       cannot distinguish consulted-but-redundant from never-consulted (the
+       memo's empty file was the first sighting of the latter). */
+    std::atomic<uint64_t> resCacheLook{0};       ///< outputs-query resolveDerivation entered
+    std::atomic<uint64_t> resCacheHit{0};        ///< ...served from the process-scoped cache
+    std::atomic<uint64_t> resCacheIns{0};        ///< ...inserted into it (shareable results)
+    std::atomic<uint64_t> drvInvalidRead{0};     ///< readDerivationCommon invalid-path entries
+    std::atomic<uint64_t> drvInvalidHit{0};      ///< ...served from the DRV_CACHE=1 map
+    std::atomic<uint64_t> drvInvalidIns{0};      ///< ...inserted into it
 
     static ProtoCounters & get()
     {
@@ -56,7 +65,8 @@ struct ProtoCounters
             stderr,
             "PROTO_COUNTERS(%s) resolve_built=%llu resolve_single_built=%llu read_drv=%llu "
             "read_drv_cache_hit=%llu valid_ask=%llu valid_uncached=%llu valid_uncached_ms=%llu "
-            "seeded_on_write=%llu register_calls=%llu register_ms=%llu\n",
+            "seeded_on_write=%llu register_calls=%llu register_ms=%llu "
+            "res_cache=%llu/%llu/%llu drv_invalid=%llu/%llu/%llu\n",
             why,
             (unsigned long long) resolveBuilt.load(std::memory_order_relaxed),
             (unsigned long long) resolveSingleBuilt.load(std::memory_order_relaxed),
@@ -67,7 +77,13 @@ struct ProtoCounters
             (unsigned long long) (validUncachedNs.load(std::memory_order_relaxed) / 1000000),
             (unsigned long long) seededOnWrite.load(std::memory_order_relaxed),
             (unsigned long long) registerCalls.load(std::memory_order_relaxed),
-            (unsigned long long) (registerNs.load(std::memory_order_relaxed) / 1000000));
+            (unsigned long long) (registerNs.load(std::memory_order_relaxed) / 1000000),
+            (unsigned long long) resCacheLook.load(std::memory_order_relaxed),
+            (unsigned long long) resCacheHit.load(std::memory_order_relaxed),
+            (unsigned long long) resCacheIns.load(std::memory_order_relaxed),
+            (unsigned long long) drvInvalidRead.load(std::memory_order_relaxed),
+            (unsigned long long) drvInvalidHit.load(std::memory_order_relaxed),
+            (unsigned long long) drvInvalidIns.load(std::memory_order_relaxed));
         std::fflush(stderr);
     }
 
