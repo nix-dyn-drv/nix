@@ -1965,15 +1965,28 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs()
                just changing the wanted hash, the redownload (or whateer
                possibly quite slow thing it was) doesn't have to be done
                again. */
-            /* PROTOTYPE (NIX_PROTO_COALESCE_REG): the early per-output
-               registration's only purpose is unlock-safety at iteration
-               end. Under the lever the dynamic output locks are hoisted
-               to function scope (see above the loop) and released only
-               after the combined end-of-build transaction, so the early
-               registration is skipped for ALL derivations — N+1
-               transactions -> 1 for an N-output chunk drv (~22ms WAL
-               fsync each at Chromium scale). */
-            if (newInfo.ca && !coalesceRegAll)
+            /* PROTOTYPE (NIX_PROTO_COALESCE_REG): under the lever the
+               dynamic output locks are hoisted to function scope (see
+               above the loop) and released only after the combined
+               end-of-build transaction, so the unlock-safety purpose of
+               the early registration is covered there and it can be
+               skipped — N+1 transactions -> 1 for an N-output chunk drv
+               (~22ms WAL fsync each at Chromium scale).
+
+               But unlock-safety is NOT its only purpose: the comment
+               above spells out a second one, and a first version of this
+               lever skipped the registration unconditionally and so
+               regressed it. For a FIXED-output derivation whose content
+               hashes differently than wanted, `checkOutputs` below throws
+               before the combined registration runs, and then the result
+               we just (possibly expensively) fetched is on disk but not
+               valid — `tests/functional/fixed.sh` asserts exactly that
+               side effect. Keep registering CAFixed outputs early; they
+               are downloads, so the extra transaction is irrelevant, and
+               the coalescing win is entirely in the floating-CA outputs
+               that chunk derivations produce. */
+            const bool isFixedOutput = std::holds_alternative<DerivationOutput::CAFixed>(output->output.raw);
+            if (newInfo.ca && (!coalesceRegAll || isFixedOutput))
                 store.registerValidPaths({{newInfo.path, newInfo}});
         }
 
