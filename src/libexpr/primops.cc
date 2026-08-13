@@ -1909,7 +1909,16 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
        serialization requires). Must happen after the outputs are
        populated, so per-output checks have somewhere to land, and
        before output paths are filled in, which consults the options.
-       The warnings for dubious values were already emitted above. */
+
+       Warnings are suppressed because this path already emitted its own,
+       strictly better versions of the same diagnostics while walking the
+       attributes above: those carry the source position of the offending
+       attribute and name the per-output replacement
+       ('outputChecks.<output>.maxSize' rather than just 'outputChecks').
+       Letting elaboration warn as well prints each one twice — which is
+       what the stale expected output in
+       tests/functional/lang/eval-okay-derivation-legacy.err.exp recorded
+       until it was corrected. */
     elaborateLegacyOptions(*state.store, drv, /*shouldWarn=*/false);
 
     if (!outputHash && !contentAddressed && !isImpure)
