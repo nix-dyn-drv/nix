@@ -234,7 +234,9 @@ static int childEntry(void * arg)
  */
 static int execOnlyChildEntry(void * arg)
 {
-    return (*reinterpret_cast<fun<int()> *>(arg))();
+    /* Read back as const: the caller owns the callable and we only invoke it. The
+       const_cast at the `clone` call exists solely because its argument is `void *`. */
+    return (*reinterpret_cast<const fun<int()> *>(arg))();
 }
 #endif
 
@@ -301,7 +303,7 @@ pid_t startProcess(fun<void()> processMain, const ProcessOptions & options)
 
 #ifdef __linux__
 
-pid_t startProcessSharedVM(fun<int()> processMain, int cloneFlags)
+pid_t startProcessSharedVM(const fun<int()> & processMain, int cloneFlags, SharedVMError * error)
 {
     /* CLONE_VM is sound only when paired with CLONE_VFORK: the calling thread is
        suspended until the child execs or exits, so by the time clone() returns the child
@@ -310,6 +312,16 @@ pid_t startProcessSharedVM(fun<int()> processMain, int cloneFlags)
        `startProcess` protects. */
     assert(cloneFlags & CLONE_VM);
     assert(cloneFlags & CLONE_VFORK);
+
+    /* Report through `error` when the caller asked for it, because a caller that is itself
+       in a shared address space cannot afford the allocation a throw costs. */
+    auto giveUp = [&](const char * what) -> pid_t {
+        if (!error)
+            throw SysError("%s", what);
+        error->errNo = errno;
+        error->what = what;
+        return -1;
+    };
 
     auto pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     size_t stackSize = 1 * 1024 * 1024;
@@ -320,16 +332,16 @@ pid_t startProcessSharedVM(fun<int()> processMain, int cloneFlags)
        an overflow without it would quietly scribble on the parent's heap. */
     auto base = static_cast<char *>(mmap(0, mapSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0));
     if (base == MAP_FAILED)
-        throw SysError("allocating stack");
+        return giveUp("allocating stack");
 
     Finally freeStack([&] { munmap(base, mapSize); });
 
     if (mprotect(base + pageSize, stackSize, PROT_READ | PROT_WRITE) == -1)
-        throw SysError("protecting stack guard page");
+        return giveUp("protecting stack guard page");
 
-    pid_t pid = clone(execOnlyChildEntry, base + mapSize, cloneFlags | SIGCHLD, &processMain);
+    pid_t pid = clone(execOnlyChildEntry, base + mapSize, cloneFlags | SIGCHLD, const_cast<fun<int()> *>(&processMain));
     if (pid == -1)
-        throw SysError("unable to clone");
+        return giveUp("unable to clone");
 
     return pid;
 }

@@ -63,6 +63,10 @@ unsigned int getMaxCPU()
 
 //////////////////////////////////////////////////////////////////////
 
+#ifndef _WIN32
+static void restoreSavedStackSize();
+#endif
+
 void restoreProcessContext(bool restoreMounts)
 {
 #ifndef _WIN32
@@ -75,6 +79,14 @@ void restoreProcessContext(bool restoreMounts)
     }
 
 #ifndef _WIN32
+    restoreSavedStackSize();
+#endif
+}
+
+#ifndef _WIN32
+
+static void restoreSavedStackSize()
+{
     if (unix::savedStackSize) {
         struct rlimit limit;
         if (getrlimit(RLIMIT_STACK, &limit) == 0) {
@@ -82,8 +94,20 @@ void restoreProcessContext(bool restoreMounts)
             setrlimit(RLIMIT_STACK, &limit);
         }
     }
-#endif
 }
+
+const char * restoreProcessContextNoThrow() noexcept
+{
+    if (auto what = unix::restoreSignalsNoThrow())
+        return what;
+
+    /* Already best-effort in `restoreProcessContext`; nothing to report. */
+    restoreSavedStackSize();
+
+    return nullptr;
+}
+
+#endif
 
 //////////////////////////////////////////////////////////////////////
 

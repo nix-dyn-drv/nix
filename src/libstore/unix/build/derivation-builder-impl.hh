@@ -311,6 +311,18 @@ protected:
     void openSlave();
 
     /**
+     * `openSlave` for a caller that may neither allocate nor throw: the pty slave name is
+     * resolved by the caller (`getPtsName` returns a `std::string`) and failures come back
+     * as a string literal with `errno` still set, instead of a `SysError`.
+     *
+     * Exists for the pre-exec stages on Linux, which share the daemon's address space
+     * (7b-2b). `openSlave` is a thin wrapper over it, so there is one implementation.
+     *
+     * @return nullptr on success.
+     */
+    const char * openSlaveNoThrow(const char * slaveName) noexcept;
+
+    /**
      * Called by prepareBuild() to start the child process for the
      * build. Must set `pid`. The child must call runChild().
      */

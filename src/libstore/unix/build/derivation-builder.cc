@@ -743,26 +743,46 @@ void DerivationBuilderImpl::prepareSandbox()
         throw Error("feature 'uid-range' is not supported on this platform");
 }
 
+const char * DerivationBuilderImpl::openSlaveNoThrow(const char * slaveName) noexcept
+{
+    /* A raw descriptor, not `AutoCloseFD`: its destructor throws when `close` fails, which
+       would allocate in a caller that may not --- and `noexcept` would turn that into a
+       `terminate`. Every exit below closes it, and `errno` is preserved across the close on
+       the failure paths so the caller's `errno` still describes what went wrong. */
+    int slave = open(slaveName, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (slave == -1)
+        return "opening pseudoterminal slave";
+
+    auto giveUp = [&](const char * what) {
+        int saved = errno;
+        ::close(slave);
+        errno = saved;
+        return what;
+    };
+
+    // Put the pt into raw mode to prevent \n -> \r\n translation.
+    struct termios term;
+    if (tcgetattr(slave, &term))
+        return giveUp("getting pseudoterminal attributes");
+
+    cfmakeraw(&term);
+
+    if (tcsetattr(slave, TCSANOW, &term))
+        return giveUp("putting pseudoterminal into raw mode");
+
+    if (dup2(slave, STDERR_FILENO) == -1)
+        return giveUp("cannot pipe standard error into log file");
+
+    ::close(slave);
+    return nullptr;
+}
+
 void DerivationBuilderImpl::openSlave()
 {
     std::string slaveName = getPtsName(builderOut.get());
 
-    AutoCloseFD builderOut = open(slaveName.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (!builderOut)
-        throw SysError("opening pseudoterminal slave");
-
-    // Put the pt into raw mode to prevent \n -> \r\n translation.
-    struct termios term;
-    if (tcgetattr(builderOut.get(), &term))
-        throw SysError("getting pseudoterminal attributes");
-
-    cfmakeraw(&term);
-
-    if (tcsetattr(builderOut.get(), TCSANOW, &term))
-        throw SysError("putting pseudoterminal into raw mode");
-
-    if (dup2(builderOut.get(), STDERR_FILENO) == -1)
-        throw SysError("cannot pipe standard error into log file");
+    if (auto what = openSlaveNoThrow(slaveName.c_str()))
+        throw SysError("%s", what);
 }
 
 #if NIX_WITH_AWS_AUTH
@@ -867,9 +887,14 @@ void DerivationBuilderImpl::startChild()
             openSlave();
 
             /* Everything up to here stays on this side of the exec deliberately.
-               NO_NEW_PRIVS, seccomp, landlock and personality all survive execve, so
-               moving them would buy nothing and would mean shipping a BPF program
-               through the spec. */
+               NO_NEW_PRIVS, seccomp, landlock and personality all survive execve, so on
+               *this* path moving them would buy nothing and would mean shipping a BPF
+               program through the spec.
+
+               The chroot path did have to move them (7b-2a, 7b-2b) --- not because they
+               fail to survive the exec, but because *computing* them allocates, and there
+               the pre-exec stage shares the daemon's live heap. This stage is an ordinary
+               fork with a copy-on-write heap of its own, so ordinary code is sound. */
             commonChildInit();
             enterChroot();
 

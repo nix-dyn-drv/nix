@@ -41,6 +41,21 @@ void ensureStackSizeAtLeast(size_t stackSize);
  */
 void restoreProcessContext(bool restoreMounts = true);
 
+#ifndef _WIN32
+/**
+ * `restoreProcessContext(false)` for a caller that may neither allocate nor throw --- a
+ * child that shares its parent's address space, where a `SysError` would allocate in the
+ * parent's live heap.
+ *
+ * Mount-namespace restoration is deliberately not offered: it needs a `getcwd` buffer and
+ * a chroot dance, and no shared-address-space caller wants it. See `doExecChild` in
+ * `libutil/linux/processes.cc`, which inlines that case for `vfork`.
+ *
+ * @return nullptr on success, or a string literal with `errno` still set.
+ */
+const char * restoreProcessContextNoThrow() noexcept;
+#endif
+
 /**
  * @return the path of the current executable.
  */

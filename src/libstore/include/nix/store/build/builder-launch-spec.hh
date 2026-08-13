@@ -103,6 +103,7 @@ enum class Field : uint32_t {
     SeccompBpf,       ///< bytes: pre-compiled BPF program (seccomp_export_bpf), 8-byte insns
     NoNewPrivs,       ///< u64: nonzero to set PR_SET_NO_NEW_PRIVS before installing the filter
     PersonalityFlags, ///< u64: bit0 PER_LINUX32, bit1 UNAME26, bit2 ADDR_NO_RANDOMIZE — decided daemon-side
+    LandlockScoped,   ///< u64: `landlock_ruleset_attr::scoped` mask; absent or 0 means apply no ruleset
 
     Count, ///< not a field
 };
@@ -112,7 +113,7 @@ inline constexpr uint32_t fieldCount = static_cast<uint32_t>(Field::Count);
 /** "NIXLNCH" plus a NUL, little-endian. */
 inline constexpr uint64_t magic = 0x00'48'43'4e'4c'58'49'4eULL;
 
-inline constexpr uint32_t formatVersion = 4;
+inline constexpr uint32_t formatVersion = 5;
 
 /** Slot offset meaning "this field was never set", distinct from "set to empty". */
 inline constexpr uint32_t absent = 0xffffffffu;

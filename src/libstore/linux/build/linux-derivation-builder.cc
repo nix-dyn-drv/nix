@@ -14,6 +14,7 @@
 #include "nix/util/logging.hh"
 #include "nix/util/current-process.hh"
 #include "nix/util/serialise.hh"
+#include "nix/util/terminal.hh"
 #include "nix/store/build/child.hh"
 #include "nix/store/build/sandbox-mount.hh"
 #include "linux/fchmodat2-compat.hh"
@@ -81,7 +82,7 @@ static int move_mount(int sourceDirFd, const char * source, int destDirFd, const
 
 namespace nix {
 
-static void raiseAmbientCaps();
+static const char * raiseAmbientCaps();
 
 #if HAVE_SECCOMP
 /* Build the syscall filter and return the live context; the caller releases
@@ -267,35 +268,64 @@ static int getLandlockAbiVersion()
     return abiVersion;
 }
 
-static void setupLandlock()
+#endif
+
+/**
+ * The landlock policy, reduced to the one integer that expresses it: the `scoped` mask of
+ * the ruleset, or 0 for "apply nothing". There are no filesystem rules, so this really is
+ * the whole decision.
+ *
+ * Split out of `setupLandlock` for the same reason `buildSeccompFilter` was split out of
+ * `setupSeccomp` (7b-2a): the *decision* needs an ABI probe and a logger and belongs in
+ * the daemon, while the *application* has to happen after `pivot_root` in
+ * `nix-launch-builder`, because `landlock_create_ruleset` allocates and the pre-exec stage
+ * shares the daemon's heap once 7b-2b is on.
+ *
+ * Cached: the kernel's landlock ABI version is a per-daemon constant, so probing it per
+ * build would be a syscall and a log line for an answer that cannot change.
+ */
+static uint64_t landlockScopedMask()
 {
-    bool landlockSupportsScopeAbstractUnixSocket = []() {
+#if DO_LANDLOCK
+    static const uint64_t cached = []() -> uint64_t {
         int abiVersion = getLandlockAbiVersion();
         if (abiVersion >= 6)
             /* All good, we can use LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET. See
-               https://docs.kernel.org/userspace-api/landlock.html#abstract-unix-socket-abi-6 */
-            return true;
+               https://docs.kernel.org/userspace-api/landlock.html#abstract-unix-socket-abi-6
 
-        if (abiVersion == -1) {
+               This prevents multiple FODs from communicating with each other
+               via abstract sockets. Note that cooperating processes outside the
+               sandbox can still connect to an abstract socket created by the FOD. To
+               mitigate that issue entirely we'd still need network namespaces.
+
+               TODO: Consider adding more landlock rules for filesystem access as
+               defense-in-depth on top. */
+            return LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
+
+        if (abiVersion == -1)
             debug("landlock is not available");
-            return false;
-        }
-
-        debug("landlock version %d does not support LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET", abiVersion);
-        return false;
+        else
+            debug("landlock version %d does not support LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET", abiVersion);
+        return 0;
     }();
+    return cached;
+#else
+    return 0;
+#endif
+}
 
-    /* Bail out early if landlock is not enabled or LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET wouldn't work.
-       TODO: Consider adding more landlock rules for filesystem access as defense-in-depth on top. */
-    if (!landlockSupportsScopeAbstractUnixSocket)
+#if DO_LANDLOCK
+
+/** Apply `landlockScopedMask()` to *this* process. The `enterChroot` path; the launch-spec
+ *  path installs the same mask in the helper instead. */
+static void setupLandlock()
+{
+    uint64_t scoped = landlockScopedMask();
+    if (!scoped)
         return;
 
     ::landlock_ruleset_attr attr = {
-        /* This prevents multiple FODs from communicating with each other
-           via abstract sockets. Note that cooperating processes outside the
-           sandbox can still connect to an abstract socket created by the FOD. To
-           mitigate that issue entirely we'd still need network namespaces. */
-        .scoped = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET,
+        .scoped = scoped,
     };
 
     /* This better not fail - if the kernel reports a new enough ABI version we
@@ -461,6 +491,30 @@ void ChrootLinuxDerivationBuilder::prepareSandbox()
     }
 }
 
+/**
+ * How a pre-exec stage reports back when it shares the daemon's address space (7b-2b).
+ *
+ * This replaces the `sendPid` pipe: under CLONE_VM the shared address space already *is* a
+ * channel, so a pid is a store rather than a `fmt` plus a `write` plus a `readLine`. It
+ * also replaces `handleChildException`, which cannot run there --- it allocates and writes
+ * `std::cerr`, whose stream state the suspended daemon owns.
+ *
+ * `what` therefore points at a string *literal*, never at formatted text; the daemon
+ * rebuilds the `SysError`/`Error` from `{errNo, what}` on the other side. `errNo == 0`
+ * means "plain `Error`, no strerror suffix", which some messages the functional suite
+ * greps depend on.
+ *
+ * Ordering is the vfork shape: release fence in the stage, acquire fence in the daemon.
+ * The kernel's exec/exit path already provides the barrier, so these compile to nothing
+ * on x86 and exist to say which side owns the field when.
+ */
+struct LaunchHandoff
+{
+    pid_t innerPid = -1;
+    int errNo = 0;
+    const char * what = nullptr;
+};
+
 void ChrootLinuxDerivationBuilder::startChild()
 {
     RunChildArgs args{
@@ -507,9 +561,6 @@ void ChrootLinuxDerivationBuilder::startChild()
 
     usingUserNamespace = userNamespacesSupported();
 
-    Pipe sendPid;
-    sendPid.create();
-
     /* Built before the clone, because it names the sync pipe the child will block on and
        because building it needs the heap. Empty on the lever-off path. */
     AutoCloseFD specFd;
@@ -520,149 +571,277 @@ void ChrootLinuxDerivationBuilder::startChild()
         helperPath = launchBuilderPath();
     }
 
-    Pid helper = startProcess([&]() {
-        sendPid.readSide.close();
+    /* Both launch levers are read HERE rather than in the stage that acts on them:
+       `getEnv` allocates, and under `outerSharedVm` neither stage may.
 
-        /* We need to open the slave early, before
-           CLONE_NEWUSER. Otherwise we get EPERM when running as
-           root. */
-        openSlave();
+       - `sharedVmLaunch` (7b-1) clones the *inner* stage with CLONE_VM, so it shares the
+         outer stage --- itself an ordinary fork of the daemon, single-threaded and about
+         to be suspended. That halves the page-table copying, and the "no allocation" rule
+         does not bite, because the heap being shared is a copy-on-write copy nobody else
+         is using.
+       - `outerSharedVm` (7b-2b) makes the *outer* stage a CLONE_VM child too, which
+         removes the last full copy of the daemon's address space --- 87% of parent-thread
+         CPU at per-edge Chromium scale, ~178k forks per cold build. From here on the
+         shared heap is the daemon's *live* heap, with the daemon's other threads still
+         running, so both stages must obey signal-handler-grade rules: no allocation, no
+         exceptions, no glibc credential wrappers, no `std::cerr`. See
+         `startProcessSharedVM`'s contract, and `doExecChild` in libutil for the same
+         discipline applied to `vfork`. */
+    bool sharedVmLaunch = useHelper && getEnv("NIX_PROTO_VFORK_LAUNCH") == "1";
+    bool outerSharedVm = sharedVmLaunch && getEnv("NIX_PROTO_VFORK_OUTER") == "1";
 
-        try {
-            /* Drop additional groups here because we can't do it
-               after we've created the new user namespace. */
-            if (setgroups(0, 0) == -1) {
-                if (errno != EPERM)
-                    throw SysError("setgroups failed");
-                if (store.config->getLocalSettings().requireDropSupplementaryGroups)
-                    throw Error(
-                        "setgroups failed. Set the require-drop-supplementary-groups option to false to skip this step.");
+    ProcessOptions options;
+    options.cloneFlags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_PARENT | SIGCHLD;
+    if (derivationType.isSandboxed())
+        options.cloneFlags |= CLONE_NEWNET;
+    if (usingUserNamespace)
+        options.cloneFlags |= CLONE_NEWUSER;
+
+    /* --- Prep the stages are no longer allowed to do for themselves (7b-2b).
+
+       Each item below is an allocation, a lock, or a `std::string` return value that would
+       land in the daemon's live heap once the outer stage shares its address space. Done
+       unconditionally rather than under `if (outerSharedVm)`: one code path is one thing
+       to audit, and the ordinary path exercises exactly what the shared-VM path runs. */
+
+    /* `openSlave()` resolves the name with `getPtsName`, which returns a `std::string`. */
+    char ptsName[PATH_MAX];
+    {
+        auto name = getPtsName(builderOut.get());
+        if (name.size() >= sizeof(ptsName))
+            throw Error("pseudoterminal slave name '%s' does not fit in PATH_MAX", name);
+        memcpy(ptsName, name.c_str(), name.size() + 1);
+    }
+
+    /* Reading a `Setting` takes a lock. */
+    const bool requireDropGroups = store.config->getLocalSettings().requireDropSupplementaryGroups;
+
+    /* `fmt` allocates; `helperPath.c_str()` does not, so it is used in place. */
+    const std::string specFdArg = useHelper ? fmt("%d", specFd.get()) : std::string{};
+
+    /* Where a stage reports its result. Under CLONE_VM the shared address space *is* the
+       channel, which is why the `sendPid` pipe and the `fmt("%d\n", child)` that fed it
+       are gone from that path --- and it is the only channel available, since formatting a
+       message or writing `std::cerr` are both forbidden there. A *forked* stage would
+       write a copy-on-write copy the daemon can never see, so that path keeps the pipe. */
+    LaunchHandoff handoff;
+    Pipe sendPid;
+    if (!outerSharedVm)
+        sendPid.create();
+
+    /* The inner stage: the clone that runs it has already created the namespaces, so this
+       finishes the pre-exec setup and execs the helper. */
+    auto innerBody = [&]() -> int {
+        auto report = [&](int errNo, const char * what) {
+            if (!outerSharedVm) {
+                if (errNo)
+                    throw SysError(errNo, "%s", what);
+                throw Error("%s", what);
             }
+            /* `what` is a string LITERAL, always. Formatting allocates, and
+               `handleChildException` --- what the forking path uses --- allocates *and*
+               writes `std::cerr`, whose stream state the suspended daemon owns. The
+               daemon turns {errNo, what} back into the exception this used to throw. */
+            handoff.errNo = errNo;
+            handoff.what = what;
+            std::atomic_thread_fence(std::memory_order_release);
+            _exit(1);
+        };
+        auto die = [&](const char * what) { report(errno, what); };
 
-            ProcessOptions options;
-            options.cloneFlags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_PARENT | SIGCHLD;
-            if (derivationType.isSandboxed())
-                options.cloneFlags |= CLONE_NEWNET;
-            if (usingUserNamespace)
-                options.cloneFlags |= CLONE_NEWUSER;
+        if (sharedVmLaunch) {
+            /* startProcess's wrapper normally does this; there is no wrapper
+               on the shared-VM path. Without it a killed daemon leaves
+               runaway builders. */
+            if (prctl(PR_SET_PDEATHSIG, SIGKILL) == -1)
+                die("setting death signal");
+        }
+        /* commonChildInit minus the logger (7b-2a): `logger =
+           makeSimpleLogger().release()` is a heap allocation and a
+           write to a global, both of which are daemon-clobbering
+           hazards now that 7b-2b makes this body share the daemon's
+           address space. The launch path reports through raw fds
+           and never logs, so it never needed one. */
+        if (auto what = restoreProcessContextNoThrow())
+            die(what);
+        if (setsid() == -1)
+            die("creating a new session");
+        if (dup2(STDERR_FILENO, STDOUT_FILENO) == -1)
+            die("cannot dup stderr into stdout");
+        {
+            int fdDevNull = open("/dev/null", O_RDWR | O_CLOEXEC);
+            if (fdDevNull == -1)
+                die("cannot open '/dev/null'");
+            if (dup2(fdDevNull, STDIN_FILENO) == -1)
+                die("cannot dup null device into stdin");
+            close(fdDevNull);
+        }
 
-            pid_t child;
+        /* Seccomp, NO_NEW_PRIVS, personality and landlock used to be applied HERE,
+           surviving the execve (7a's design; the helper links libc alone and cannot run
+           libseccomp). 7b-2a activated the escape hatch that comment described --- the
+           daemon pre-compiles the BPF and the helper installs it with a bare prctl,
+           restoring the classic post-pivot ordering --- and 7b-2b did the same for
+           landlock, which had to move for the same reason: `landlock_create_ruleset`
+           allocates, and this body now shares the daemon's heap. Nothing sandbox-defining
+           is applied here any more; see `addLaunchSpecFields`. */
 
-            if (useHelper) {
-                /* The builder is launched with CLONE_VM, which skips the page-table copy
-                   that makes process creation scale with the daemon's heap.
-                   CLONE_VFORK is what makes that safe: this process is suspended until
-                   the child execs, so the clone stack is provably unused by the time
-                   startProcessSharedVM returns.
+        /* Both fds must survive the exec: the spec to be mapped, and the
+           sync pipe so the helper can block until the parent has written
+           our uid map and captured our mount namespace. */
+        if (fcntl(specFd.get(), F_SETFD, 0) == -1)
+            die("clearing close-on-exec on the launch spec");
+        if (fcntl(userNamespaceSync.readSide.get(), F_SETFD, 0) == -1)
+            die("clearing close-on-exec on the sandbox sync pipe");
 
-                   Note whose address space is being shared. We are already a fork of the
-                   daemon --- single-threaded, and about to be suspended --- so the child
-                   shares *this* process, not the daemon. The "no allocation" rule that
-                   applies when sharing with a live multi-threaded daemon therefore does
-                   not apply here, and ordinary code below is sound. Removing the outer
-                   fork as well is a separate step, and that one does have to obey it.
+        /* Last, because it drops this process's effective set. */
+        if (auto what = raiseAmbientCaps())
+            die(what);
 
-                   This still halves the copying: the daemon's address space is currently
-                   duplicated twice per build, once for this fork and once for the clone
-                   below. */
-                bool sharedVmLaunch = getEnv("NIX_PROTO_VFORK_LAUNCH") == "1";
+        execl(helperPath.c_str(), "nix-launch-builder", specFdArg.c_str(), nullptr);
 
-                auto childMain = [&]() -> int {
-                    if (sharedVmLaunch) {
-                        /* startProcess's wrapper normally does this; there is no wrapper
-                           on the shared-VM path. Without it a killed daemon leaves
-                           runaway builders. */
-                        if (prctl(PR_SET_PDEATHSIG, SIGKILL) == -1)
-                            throw SysError("setting death signal");
-                    }
-                    /* commonChildInit minus the logger (7b-2a): `logger =
-                       makeSimpleLogger().release()` is a heap allocation and a
-                       write to a global, both of which become daemon-clobbering
-                       hazards once 7b-2b makes this body share the daemon's
-                       address space. The launch path reports through raw fds
-                       and never logs, so it never needed one. */
-                    restoreProcessContext(false);
-                    if (setsid() == -1)
-                        throw SysError("creating a new session");
-                    if (dup2(STDERR_FILENO, STDOUT_FILENO) == -1)
-                        throw SysError("cannot dup stderr into stdout");
-                    {
-                        int fdDevNull = open("/dev/null", O_RDWR | O_CLOEXEC);
-                        if (fdDevNull == -1)
-                            throw SysError("cannot open '/dev/null'");
-                        if (dup2(fdDevNull, STDIN_FILENO) == -1)
-                            throw SysError("cannot dup null device into stdin");
-                        close(fdDevNull);
-                    }
+        /* The path is not in the message any more: it would have to be formatted. It is a
+           fixed libexec path, and the daemon logs it on the way in. */
+        die("executing the sandbox setup helper");
 
-                        /* Seccomp, NO_NEW_PRIVS and personality used to be
-                           applied HERE, surviving the execve (7a's design; the
-                           helper links libc alone and cannot run libseccomp).
-                           7b-2a activates the escape hatch that comment
-                           described: the daemon pre-compiles the BPF and the
-                           helper installs it with a bare prctl, restoring the
-                           classic post-pivot ordering. Landlock is the one
-                           piece still applied pre-exec — it allocates, so it
-                           BLOCKS 7b-2b until ported (it is DO_LANDLOCK-gated
-                           and off in this build). */
-#if DO_LANDLOCK
-                        try {
-                            setupLandlock();
-                        } catch (SysError & e) {
-                            if (e.errNo != EPERM)
-                                throw;
-                            warn("setting up landlock: %s", e.message());
-                        }
-#endif
+        /* Unreachable --- `die` either throws or `_exit`s --- but `die` is a lambda, so the
+           compiler cannot see that. Exiting non-zero is the right fallback anyway: the
+           daemon reports "unable to start build process". */
+        return 1;
+    };
 
-                        /* Both fds must survive the exec: the spec to be mapped, and the
-                           sync pipe so the helper can block until the parent has written
-                           our uid map and captured our mount namespace. */
-                        if (fcntl(specFd.get(), F_SETFD, 0) == -1)
-                            throw SysError("clearing close-on-exec on the launch spec");
-                        if (fcntl(userNamespaceSync.readSide.get(), F_SETFD, 0) == -1)
-                            throw SysError("clearing close-on-exec on the sandbox sync pipe");
-
-                        /* Last, because it drops this process's effective set. */
-                        raiseAmbientCaps();
-
-                    auto fdArg = fmt("%d", specFd.get());
-                    execl(helperPath.c_str(), "nix-launch-builder", fdArg.c_str(), nullptr);
-
-                    throw SysError("executing %s", PathFmt(helperPath));
-                };
-
-                if (sharedVmLaunch)
-                    child = startProcessSharedVM(
-                        [&]() -> int {
-                            /* No wrapper here, so exceptions have to be caught before
-                               they reach the clone entry point and terminate. This
-                               reproduces what startProcess's wrapper does: report the
-                               exception on stderr, where the parent reads it. */
-                            try {
-                                childMain();
-                            } catch (...) {
-                                handleChildException(true);
-                            }
-                            _exit(1);
-                        },
-                        options.cloneFlags | CLONE_VM | CLONE_VFORK);
-                else
-                    child = startProcess([&]() { childMain(); }, options);
-            } else
-                child = startProcess([this, args = std::move(args)]() { runChild(std::move(args)); }, options);
-
-            writeFull(sendPid.writeSide.get(), fmt("%d\n", child));
-            _exit(0);
+    /* Wrapped once, in the daemon, because `fun<int()>` holds a `std::function` and
+       building one allocates --- so the outer stage cannot build it. The wrapper is the
+       only thing that differs between the paths: a forking stage reports exceptions on
+       stderr, a shared-VM stage has nothing left that throws and no stream it may
+       touch. */
+    const fun<int()> innerMain = [&]() -> int {
+        if (outerSharedVm)
+            return innerBody();
+        /* No wrapper on the CLONE_VM path, so exceptions have to be caught before they
+           reach the clone entry point and terminate. This reproduces what startProcess's
+           wrapper does: report the exception on stderr, where the parent reads it. */
+        try {
+            return innerBody();
         } catch (...) {
             handleChildException(true);
-            _exit(1);
         }
-    });
+        _exit(1);
+    };
 
-    sendPid.writeSide.close();
+    /* The outer stage exists to hold the mutations that must not touch the daemon --- the
+       pty slave becoming stderr, and dropping supplementary groups, which has to happen
+       before CLONE_NEWUSER --- and then to clone the inner stage with CLONE_PARENT so the
+       builder is parented to the daemon rather than to a process that is about to exit. */
+    const fun<int()> outerMain = [&]() -> int {
+        auto report = [&](int errNo, const char * what) {
+            if (!outerSharedVm) {
+                if (errNo)
+                    throw SysError(errNo, "%s", what);
+                throw Error("%s", what);
+            }
+            handoff.errNo = errNo;
+            handoff.what = what;
+            std::atomic_thread_fence(std::memory_order_release);
+            _exit(1);
+        };
+        auto die = [&](const char * what) { report(errno, what); };
+
+        if (!outerSharedVm)
+            sendPid.readSide.close();
+
+        /* We need to open the slave early, before CLONE_NEWUSER. Otherwise we get EPERM
+           when running as root. */
+        if (auto what = openSlaveNoThrow(ptsName))
+            die(what);
+
+        /* Drop additional groups here because we can't do it after we've created the new
+           user namespace.
+
+           A raw syscall, not glibc's `setgroups`: glibc implements the POSIX
+           "credentials are per-process" rule by signalling every thread to make the
+           same change (`nptl(7)`, `__nptl_setxid`), and under CLONE_VM that machinery
+           walks the *daemon's* thread list and waits on the daemon's threads. The
+           SYS_setgroups32 dance is glibc defining SYS_setgroups as the 16-bit call;
+           see `doExecChild` in libutil, which has the same problem. */
+#ifdef SYS_setgroups32
+        long setgroupsCall = SYS_setgroups32;
+#else
+        long setgroupsCall = SYS_setgroups;
+#endif
+        if (::syscall(setgroupsCall, 0, nullptr) == -1) {
+            if (errno != EPERM)
+                die("setgroups failed");
+            if (requireDropGroups)
+                report(
+                    0, "setgroups failed. Set the require-drop-supplementary-groups option to false to skip this step.");
+        }
+
+        pid_t child;
+
+        if (useHelper) {
+            if (sharedVmLaunch) {
+                /* CLONE_VM skips the page-table copy that makes process creation scale
+                   with the daemon's heap; CLONE_VFORK is what makes it safe, by
+                   suspending us until the child execs, so the clone stack is provably
+                   unused by the time this returns. The out-param spelling is the
+                   no-throw one --- under `outerSharedVm` an exception here would
+                   allocate in the daemon's heap and unwind with no handler. */
+                SharedVMError err;
+                child = startProcessSharedVM(innerMain, options.cloneFlags | CLONE_VM | CLONE_VFORK, &err);
+                if (child == -1) {
+                    errno = err.errNo;
+                    die(err.what);
+                }
+            } else
+                child = startProcess([&]() { innerMain(); }, options);
+        } else
+            child = startProcess([this, args = std::move(args)]() { runChild(std::move(args)); }, options);
+
+        if (outerSharedVm) {
+            /* The inner stage writes the same struct, so a failure it reported before
+               exec must not be overwritten with a pid the daemon would then wait on. */
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (handoff.what)
+                _exit(1);
+            handoff.innerPid = child;
+            std::atomic_thread_fence(std::memory_order_release);
+        } else
+            writeFull(sendPid.writeSide.get(), fmt("%d\n", child));
+
+        _exit(0);
+    };
+
+    Pid helper;
+    if (outerSharedVm) {
+        SharedVMError err;
+        pid_t outerPid = startProcessSharedVM(outerMain, CLONE_VM | CLONE_VFORK, &err);
+        if (outerPid == -1)
+            throw SysError(err.errNo, "%s", err.what);
+        helper = outerPid;
+    } else
+        helper = startProcess([&]() {
+            try {
+                outerMain();
+            } catch (...) {
+                handleChildException(true);
+                _exit(1);
+            }
+        });
+
+    if (!outerSharedVm)
+        sendPid.writeSide.close();
 
     if (auto status = helper.wait(); !statusOk(status)) {
+        /* The shared-VM stages report {errno, literal} through the handoff instead of
+           formatting onto stderr, so turn that back into the exception the forking path
+           would have thrown. */
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (outerSharedVm && handoff.what) {
+            if (handoff.errNo)
+                throw SysError(handoff.errNo, "%s", handoff.what);
+            throw Error("%s", handoff.what);
+        }
         processSandboxSetupMessages();
         // Only reached if the child process didn't send an exception.
         throw Error("unable to start build process: %s", statusToString(status));
@@ -686,10 +865,16 @@ void ChrootLinuxDerivationBuilder::startChild()
         userNamespaceSync.writeSide = -1;
     });
 
-    FdSource sendPidSource(sendPid.readSide.get());
-    auto ss = tokenizeString<std::vector<std::string>>(sendPidSource.readLine());
-    assert(ss.size() == 1);
-    pid = string2Int<pid_t>(ss[0]).value();
+    if (outerSharedVm) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        assert(handoff.innerPid > 0);
+        pid = handoff.innerPid;
+    } else {
+        FdSource sendPidSource(sendPid.readSide.get());
+        auto ss = tokenizeString<std::vector<std::string>>(sendPidSource.readLine());
+        assert(ss.size() == 1);
+        pid = string2Int<pid_t>(ss[0]).value();
+    }
     auto thisProcPath = procPath / std::to_string(static_cast<pid_t>(pid));
 
     if (usingUserNamespace) {
@@ -1005,8 +1190,12 @@ void ChrootLinuxDerivationBuilder::enterChroot()
  * including its reason for going around libcap --- a large build closure for a handful of
  * bits --- and its `EINVAL` swallow, which covers kernels older than the capability
  * numbers these headers know about.
+ *
+ * @return nullptr on success, or a string literal naming what failed with `errno` still
+ * set. It reports rather than throws because its only caller runs in a stage that shares
+ * the daemon's address space, where throwing allocates (7b-2b).
  */
-static void raiseAmbientCaps()
+static const char * raiseAmbientCaps()
 {
     static constexpr uint32_t LINUX_CAPABILITY_VERSION_3 = 0x20080522;
     static constexpr uint32_t LINUX_CAPABILITY_U32S_3 = 2;
@@ -1032,11 +1221,13 @@ static void raiseAmbientCaps()
     }
 
     if (syscall(SYS_capset, &header, data) == -1)
-        throw SysError("setting capabilities for the sandbox setup helper");
+        return "setting capabilities for the sandbox setup helper";
 
     for (unsigned cap = 0; cap <= CAP_LAST_CAP; ++cap)
         if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0) == -1 && errno != EINVAL)
-            throw SysError("raising ambient capabilities for the sandbox setup helper");
+            return "raising ambient capabilities for the sandbox setup helper";
+
+    return nullptr;
 }
 
 void ChrootLinuxDerivationBuilder::addLaunchSpecFields(launchSpec::Writer & spec)
@@ -1148,12 +1339,12 @@ void ChrootLinuxDerivationBuilder::addLaunchSpecFields(launchSpec::Writer & spec
     spec.setU64(Field::SyncReadFd, userNamespaceSync.readSide.get());
     spec.setU64(Field::MakeEtcReadOnly, drv.useUidRange() ? 0 : 1);
 
-    /* 7b-2a: seccomp, NO_NEW_PRIVS and personality used to be applied by the
-       pre-exec child (surviving the execve); they now cross via the spec so
-       the child body can stop running libstore code before 7b-2b shares the
-       daemon's heap. The DECISIONS stay daemon-side — they need
-       NIX_LOCAL_SYSTEM, utsname and libseccomp — the helper only issues raw
-       prctl/personality calls. */
+    /* 7b-2a/7b-2b: seccomp, NO_NEW_PRIVS, personality and landlock used to be
+       applied by the pre-exec child (surviving the execve); they now cross via
+       the spec so the child body can stop running libstore code before 7b-2b
+       shares the daemon's heap. The DECISIONS stay daemon-side — they need
+       NIX_LOCAL_SYSTEM, utsname, libseccomp and the landlock ABI probe — the
+       helper only issues raw prctl/personality/landlock calls. */
     {
         uint64_t pers = 1 << 2; /* ADDR_NO_RANDOMIZE: unconditional, as in setPersonality */
         struct utsname utsbuf;
@@ -1173,6 +1364,9 @@ void ChrootLinuxDerivationBuilder::addLaunchSpecFields(launchSpec::Writer & spec
         auto bpf = exportSeccompBpf(localSettings);
         if (!bpf.empty())
             spec.setString(Field::SeccompBpf, bpf);
+
+        if (auto scoped = landlockScopedMask())
+            spec.setU64(Field::LandlockScoped, scoped);
     }
 }
 

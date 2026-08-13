@@ -33,33 +33,36 @@
  * The tail of what `runChild` used to do: chdir, close inherited descriptors, core-dump
  * and umask limits, drop to the build user, report setup success, exec.
  *
- * Not here, and deliberately: `NO_NEW_PRIVS`, seccomp, landlock and personality all
- * **survive `execve`**, so they stay on the pre-exec side. That means the spec never has
- * to carry a BPF program or a landlock ruleset, and the sandbox's most security-critical
- * setup keeps running from code that already works. Mounts and `pivot_root` do not
- * survive in the same sense and land here later, along with the rendezvous that
- * recursive-nix depends on.
+ * Also here, since 7b-2a/7b-2b: `NO_NEW_PRIVS`, personality, seccomp and landlock. All
+ * four **survive `execve`**, so they could in principle stay on the pre-exec side --- and
+ * did, until the pre-exec stage began sharing the daemon's address space (`CLONE_VM`).
+ * From that point an allocation there is daemon heap corruption, and `seccomp_init` and
+ * `landlock_create_ruleset` both allocate. So the *decision* stays in the daemon, where
+ * it needs `NIX_LOCAL_SYSTEM`, `utsname`, libseccomp and a logger, and only the
+ * *installation* happens here, with bare `prctl` and raw syscalls.
+ *
+ * That also puts them back in the classic order: after `pivot_root`, before the
+ * credentials drop.
  *
  * ## If the sandbox policy ever needs to change, extend this program
  *
- * That split is not permanent, and the direction it moves in is one-way: **into here**.
+ * The direction this split moves in is one-way: **into here**.
  *
  * Personality and `NO_NEW_PRIVS` are free to sit on either side; they are inherited and
  * sticky, and nothing the setup does depends on them.
  *
- * seccomp and landlock are not. A filter installed before the exec applies to *this
- * program too*, and the only reason that works today is that nix's current filter is
- * permissive enough to allow `mount`, `pivot_root` and `setuid`. That is a property of
- * the present policy, not a guarantee. Any policy that tightens --- a stricter default, a
- * per-derivation filter, a landlock ruleset that does not already allow the setup's own
- * filesystem access --- must be installed *here*, as the last action before `execve`,
- * because a pre-exec install would forbid the very work that has to happen in between.
+ * seccomp and landlock are not, which is the other reason they belong here. A filter
+ * installed before the exec applies to *this program too*, and the only reason a pre-exec
+ * install ever worked is that nix's filter is permissive enough to allow `mount`,
+ * `pivot_root` and `setuid` --- a property of the present policy, not a guarantee. Any
+ * policy that tightens (a stricter default, a per-derivation filter, a landlock ruleset
+ * covering filesystem access) must be installed here, as late as possible, because a
+ * pre-exec install would forbid the very work that has to happen in between.
  *
- * When that day comes, do **not** reach for libseccomp: linking it here reopens the cost
- * that `dependencies : []` exists to prevent. Compile the filter in the daemon with
- * `seccomp_export_bpf` and carry the program through the spec as opaque bytes, then
- * install it with `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)`. The arena already
- * carries arbitrary bytes, embedded NULs and all.
+ * Do **not** reach for libseccomp or libcap to do it: linking them here reopens the cost
+ * that `dependencies : []` exists to prevent. Compile in the daemon (`seccomp_export_bpf`),
+ * carry the result through the spec as opaque bytes or a flag, and install it with a raw
+ * syscall. The arena already carries arbitrary bytes, embedded NULs and all.
  *
  * Note that credentials go through ordinary glibc here. The raw-syscall rule applies to
  * the clone child, which shares the daemon's address space; this process does not --- it
@@ -95,6 +98,21 @@
 #include <unistd.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+
+/* Landlock, guarded the way libstore's `DO_LANDLOCK` is but without reaching for
+   `store-config-private.hh` --- this program includes no libstore headers. Both sides are
+   compiled from the same tree against the same kernel headers, so the two guards agree;
+   if they ever disagree the spec-set-but-cannot-apply case below refuses to run rather
+   than silently dropping a sandbox restriction. */
+#if __has_include(<linux/landlock.h>)
+#  include <linux/landlock.h>
+#endif
+#if defined(LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET) && defined(__NR_landlock_create_ruleset) \
+    && defined(__NR_landlock_restrict_self)
+#  define LAUNCH_DO_LANDLOCK 1
+#else
+#  define LAUNCH_DO_LANDLOCK 0
+#endif
 
 namespace {
 
@@ -606,14 +624,15 @@ int main(int argc, char ** argv)
     if (auto mask = spec.getU64(Field::Umask))
         umask(static_cast<mode_t>(*mask));
 
-    /* Personality / NO_NEW_PRIVS / seccomp (7b-2a): DECIDED daemon-side and
-       carried as flags plus a pre-compiled BPF program, INSTALLED here with
-       bare syscalls — this binary links libc alone, which is exactly why the
-       compile cannot happen here. Placement restores the classic ordering
-       (after pivot_root, before the credentials drop). Installing the filter
-       without NO_NEW_PRIVS relies on the ambient CAP_SYS_ADMIN we still hold
-       from the user namespace, mirroring libseccomp's CTL_NNP=0 load. All
-       three fields absent => an old daemon applied them before exec. */
+    /* Personality / NO_NEW_PRIVS / seccomp / landlock (7b-2a, 7b-2b): DECIDED
+       daemon-side and carried as flags plus a pre-compiled BPF program,
+       INSTALLED here with bare syscalls — this binary links libc alone, which
+       is exactly why the compile cannot happen here. Placement restores the
+       classic ordering (after pivot_root, before the credentials drop).
+       Installing the filter without NO_NEW_PRIVS relies on the ambient
+       CAP_SYS_ADMIN we still hold from the user namespace, mirroring
+       libseccomp's CTL_NNP=0 load. All four fields absent => an old daemon
+       applied them before exec. */
     if (auto pers = spec.getU64(Field::PersonalityFlags)) {
         if (*pers & 1) {
             errno = 0;
@@ -650,6 +669,50 @@ int main(int argc, char ** argv)
         errno = 0;
         if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == -1)
             fail("cannot install the seccomp filter", exitSetupFailed);
+    }
+
+    /* Landlock, after seccomp because that is the order `enterChroot` used. nix's filter
+       is default-allow, so it does not block the two syscalls below; a filter that denied
+       them would have to move this above it.
+
+       The daemon probed the ABI version and reduced the whole decision to the `scoped`
+       mask, because that mask *is* the whole ruleset --- there are no filesystem rules to
+       carry. Nothing after this point connects to an abstract unix socket, so scoping them
+       here costs the setup nothing. */
+    if (auto scoped = spec.getU64(Field::LandlockScoped); scoped.value_or(0) != 0) {
+#if LAUNCH_DO_LANDLOCK
+        struct landlock_ruleset_attr attr;
+        std::memset(&attr, 0, sizeof(attr));
+        attr.scoped = *scoped;
+
+        errno = 0;
+        int rulesetFd = (int) syscall(__NR_landlock_create_ruleset, &attr, sizeof(attr), 0);
+        if (rulesetFd == -1)
+            fail("failed to create a landlock ruleset", exitSetupFailed);
+
+        int restricted = (int) syscall(__NR_landlock_restrict_self, rulesetFd, 0);
+        int restrictErrno = errno;
+        close(rulesetFd);
+
+        if (restricted == -1) {
+            /* EPERM means `allow-new-privileges` is set and we hold no CAP_SYS_ADMIN, so
+               `landlock_restrict_self` has neither of the two things it accepts. libstore
+               warned and continued on exactly this errno; anything else was fatal there
+               and stays fatal here. */
+            if (restrictErrno != EPERM) {
+                errno = restrictErrno;
+                fail("failed to apply landlock", exitSetupFailed);
+            }
+            const char warning[] = "warning: setting up landlock: Operation not permitted\n";
+            (void) !write(STDERR_FILENO, warning, sizeof(warning) - 1);
+        }
+#else
+        /* Refuse rather than drop a restriction the daemon asked for. Unreachable while
+           both sides are built from one tree; a mismatch here is a packaging bug, and
+           quietly running an unscoped sandbox is the wrong way to report it. */
+        errno = 0;
+        fail("launch spec asks for landlock, which this build cannot apply", exitBadSpec);
+#endif
     }
 
     errno = 0;

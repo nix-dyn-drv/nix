@@ -61,6 +61,15 @@ void saveSignalMask();
  */
 void restoreSignals();
 
+/**
+ * `restoreSignals` for a caller that may neither allocate nor throw --- a child that
+ * shares its parent's address space, where a `SysError` would allocate in the parent's
+ * live heap. `restoreSignals` is a thin wrapper over it.
+ *
+ * @return nullptr on success, or a string literal with `errno` still set.
+ */
+const char * restoreSignalsNoThrow() noexcept;
+
 void triggerInterrupt();
 
 } // namespace unix

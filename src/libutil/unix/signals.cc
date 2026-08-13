@@ -146,11 +146,19 @@ void unix::restoreSignals()
     // TODO: Warn about this? Have a default signal mask? The latter depends on
     //       whether we should generally inherit signal masks from the caller.
     //       I don't know what the larger unix ecosystem expects from us here.
+    if (auto what = restoreSignalsNoThrow())
+        throw SysError("%s", what);
+}
+
+const char * unix::restoreSignalsNoThrow() noexcept
+{
     if (!savedSignalMaskIsSet)
-        return;
+        return nullptr;
 
     if (sigprocmask(SIG_SETMASK, &savedSignalMask, nullptr))
-        throw SysError("restoring signals");
+        return "restoring signals";
+
+    return nullptr;
 }
 
 namespace {

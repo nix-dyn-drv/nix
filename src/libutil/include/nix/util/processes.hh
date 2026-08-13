@@ -114,6 +114,17 @@ pid_t startProcess(fun<void()> processMain, const ProcessOptions & options = Pro
 
 #ifdef __linux__
 /**
+ * Why `startProcessSharedVM` failed, for a caller that cannot catch an exception because it
+ * is itself running in a shared address space (throwing allocates).
+ */
+struct SharedVMError
+{
+    int errNo = 0;
+    /** A string literal, never formatted text. */
+    const char * what = nullptr;
+};
+
+/**
  * Clone a child that shares the parent's address space, for the sole purpose of
  * `exec`ing something. `cloneFlags` must contain both `CLONE_VM` and `CLONE_VFORK`.
  *
@@ -147,9 +158,17 @@ pid_t startProcess(fun<void()> processMain, const ProcessOptions & options = Pro
  * parent's address space, so an overflow would otherwise corrupt the parent's heap
  * silently instead of faulting.
  *
+ * `processMain` is taken by reference and never copied: `fun` holds a `std::function`, so
+ * a by-value parameter would allocate --- and the callers that matter here build the
+ * callable once, in the parent, precisely to avoid that. It must outlive the call.
+ *
+ * @param error when non-null, failures fill it and return -1 instead of throwing. Callers
+ * that are themselves inside a shared address space must pass it, for the same reason
+ * `processMain` may not throw.
+ *
  * @return the child pid; the child's return value becomes its exit status.
  */
-pid_t startProcessSharedVM(fun<int()> processMain, int cloneFlags);
+pid_t startProcessSharedVM(const fun<int()> & processMain, int cloneFlags, SharedVMError * error = nullptr);
 #endif
 
 /**
