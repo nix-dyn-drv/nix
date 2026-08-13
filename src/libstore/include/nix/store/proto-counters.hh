@@ -46,6 +46,9 @@ struct ProtoCounters
     std::atomic<uint64_t> drvInvalidRead{0};     ///< readDerivationCommon invalid-path entries
     std::atomic<uint64_t> drvInvalidHit{0};      ///< ...served from the DRV_CACHE=1 map
     std::atomic<uint64_t> drvInvalidIns{0};      ///< ...inserted into it
+    std::atomic<uint64_t> goalMemoLook{0};       ///< DerivedOutputGoal cross-invocation memo lookups
+    std::atomic<uint64_t> goalMemoHit{0};        ///< ...validity-checked hits (goal short-circuited)
+    std::atomic<uint64_t> goalMemoIns{0};        ///< ...recorded successful resolutions
 
     static ProtoCounters & get()
     {
@@ -66,7 +69,7 @@ struct ProtoCounters
             "PROTO_COUNTERS(%s) resolve_built=%llu resolve_single_built=%llu read_drv=%llu "
             "read_drv_cache_hit=%llu valid_ask=%llu valid_uncached=%llu valid_uncached_ms=%llu "
             "seeded_on_write=%llu register_calls=%llu register_ms=%llu "
-            "res_cache=%llu/%llu/%llu drv_invalid=%llu/%llu/%llu\n",
+            "res_cache=%llu/%llu/%llu drv_invalid=%llu/%llu/%llu goal_memo=%llu/%llu/%llu\n",
             why,
             (unsigned long long) resolveBuilt.load(std::memory_order_relaxed),
             (unsigned long long) resolveSingleBuilt.load(std::memory_order_relaxed),
@@ -83,7 +86,10 @@ struct ProtoCounters
             (unsigned long long) resCacheIns.load(std::memory_order_relaxed),
             (unsigned long long) drvInvalidRead.load(std::memory_order_relaxed),
             (unsigned long long) drvInvalidHit.load(std::memory_order_relaxed),
-            (unsigned long long) drvInvalidIns.load(std::memory_order_relaxed));
+            (unsigned long long) drvInvalidIns.load(std::memory_order_relaxed),
+            (unsigned long long) goalMemoLook.load(std::memory_order_relaxed),
+            (unsigned long long) goalMemoHit.load(std::memory_order_relaxed),
+            (unsigned long long) goalMemoIns.load(std::memory_order_relaxed));
         std::fflush(stderr);
     }
 
