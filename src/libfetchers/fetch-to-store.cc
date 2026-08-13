@@ -4,6 +4,8 @@
 #include "nix/util/environment-variables.hh"
 
 #include <boost/unordered/concurrent_flat_map.hpp>
+#include <sys/stat.h>
+#include <ctime>
 
 namespace nix {
 
@@ -63,6 +65,37 @@ std::pair<StorePath, Hash> fetchToStore2(
 
     auto [subpath, fingerprint] = filter ? std::pair<CanonPath, std::optional<std::string>>{path.path, std::nullopt}
                                          : path.accessor->getFingerprint(path.path);
+
+    /* PROTOTYPE (NIX_PROTO_PATH_FINGERPRINT=1, default off): host paths have
+       no accessor fingerprint, so every fresh invocation re-dumps and
+       re-hashes every `builtins.path` file even when its store path is
+       already valid — measured as the whole ingest component of the hermetic
+       llc no-op (docs/notes/tramp-floor-optimisation-queue.md). Synthesize a
+       git-index-style stat identity (dev:ino:mtime_ns:size) for REGULAR
+       FILES: enough to key the persistent sourcePathToHash cache, whose hit
+       path still re-derives the store path and re-checks validity, so a
+       stale entry can serve a WRONG HASH only if a file is rewritten
+       preserving dev+ino+size+mtime_ns — the "racily clean" exposure git
+       accepts, further narrowed by refusing fingerprints for files modified
+       in the last 2 s (an in-flight edit is the one realistic way to hit the
+       window). Directories fall through uncached (a recursive stat manifest
+       is the filter-identity fix's job, not this one's). */
+    if (!fingerprint && !filter && [] {
+            static const bool v = getEnv("NIX_PROTO_PATH_FINGERPRINT").value_or("") == "1";
+            return v;
+        }()) {
+        if (auto phys = path.getPhysicalPath()) {
+            struct stat st;
+            if (::lstat(phys->c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_mtime + 2 <= ::time(nullptr))
+                fingerprint = fmt(
+                    "proto-posix-stat:%d:%d:%d:%d:%d",
+                    (uint64_t) st.st_dev,
+                    (uint64_t) st.st_ino,
+                    (int64_t) st.st_mtim.tv_sec,
+                    (int64_t) st.st_mtim.tv_nsec,
+                    (uint64_t) st.st_size);
+        }
+    }
 
     if (fingerprint) {
         cacheKey = makeSourcePathToHashCacheKey(*fingerprint, method, subpath);
