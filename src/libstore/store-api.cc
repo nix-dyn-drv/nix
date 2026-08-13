@@ -1281,6 +1281,27 @@ std::shared_ptr<const Derivation> Store::readDerivationCached(const StorePath & 
 
 Derivation Store::readInvalidDerivation(const StorePath & drvPath)
 {
+    /* NIX_PROTO_DRV_CACHE=1 (default off): serve the RESOLUTION CRAWL's reads
+       from the same LRU `readDerivationCached` uses. This path deliberately
+       skips the validity check, and validity is the ONLY semantic difference
+       between the two read paths — a .drv's contents are immutable for its
+       (content-addressed) store path, so a parse cached by either path is
+       correct for both. Hits still pay one Derivation copy at this by-value
+       boundary; the parse (ATerm) is the expensive half. The recursive
+       outputOf resolution reads ~1 drv per edge per invocation, which made
+       trampoline resolution the top readDerivation caller in the leaf
+       profile — that is the caller this exists for. Off by default so the
+       uncached path stays available as the stress-test baseline. */
+    static const bool cacheInvalidReads = getEnv("NIX_PROTO_DRV_CACHE").value_or("") == "1";
+    if (cacheInvalidReads && drvCache) {
+        if (auto cached = drvCache->lock()->get(drvPath)) {
+            NIX_PROTO_COUNT(readDrvCacheHit);
+            return Derivation(**cached);
+        }
+        auto drv = std::make_shared<const Derivation>(readDerivationCommon(*this, drvPath, false));
+        drvCache->lock()->upsert(drvPath, drv);
+        return Derivation(*drv);
+    }
     return readDerivationCommon(*this, drvPath, false);
 }
 
