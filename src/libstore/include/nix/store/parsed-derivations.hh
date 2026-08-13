@@ -62,6 +62,18 @@ private:
      */
     std::optional<std::string> rawEncoded;
 
+    /**
+     * Lazy index for `atTopLevel`: top-level key → byte range of its value in
+     * `rawEncoded`. Built by ONE structural scan on the first probe; each
+     * probe then parses only its own slice. Offsets stay valid across copies
+     * (the copied string has identical content) and are only consulted while
+     * `rawEncoded` is held, so DOM mutation (which drops the bytes) cannot
+     * leave them dangling. `nullopt` = not built; empty map with `topIndexBad`
+     * = the scan met something irregular and every probe must use `dom()`.
+     */
+    mutable std::optional<std::map<std::string, std::pair<size_t, size_t>, std::less<>>> topIndex;
+    mutable bool topIndexBad = false;
+
 public:
     StructuredAttrs() = default;
 
@@ -106,6 +118,11 @@ public:
     {
         if (this != &other) {
             rawEncoded = other.rawEncoded;
+            /* The index describes the PREVIOUS bytes; never let it survive an
+               assignment (offsets into fresh content would be corruption, not
+               staleness). Rebuilt on demand. */
+            topIndex.reset();
+            topIndexBad = false;
             if (rawEncoded) {
                 domCache.clear();
                 materialized = false;
@@ -142,6 +159,26 @@ public:
         rawEncoded.reset();
         return domCache;
     }
+
+    /**
+     * Probe ONE top-level attribute, without materializing the DOM when the
+     * lever allows it (`NIX_PROTO_SAX=2`, default off).
+     *
+     * `elaborateLegacyOptions` answers ~14 top-level probes per legacy
+     * derivation read — every one a scalar or small object — while the
+     * payload beside them (a chunk derivation's file lists) is the bulk of
+     * the document. `dom()` charges the whole document for the first probe:
+     * profiled at 6.3% of the hermetic llc no-op, all of it materializing
+     * values nothing on the scheduler side ever reads. This walks the RAW
+     * bytes with a string/escape-aware balanced scan and parses only the
+     * matched value's slice.
+     *
+     * Falls back to `dom()` whenever the DOM is already materialized (the
+     * probe would be strictly slower than a map lookup), the lever is off,
+     * or the scan meets anything irregular (escaped key, malformed input) —
+     * correctness never depends on the scanner.
+     */
+    std::optional<nlohmann::json> atTopLevel(std::string_view name) const;
 
     /** Compare semantics, not representation: one side may still be raw bytes. */
     bool operator==(const StructuredAttrs & other) const

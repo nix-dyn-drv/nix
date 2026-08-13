@@ -16,11 +16,15 @@
 
 namespace nix {
 
+/* The three getters probe via `atTopLevel`, which under NIX_PROTO_SAX=2
+   answers from the raw bytes without materializing the DOM — legacy option
+   elaboration is why a chunk derivation's multi-megabyte payload used to be
+   parsed on every scheduler-side read. */
 static std::optional<std::string>
 getStringAttr(const StringMap & env, const StructuredAttrs * parsed, const std::string & name)
 {
     if (parsed) {
-        if (auto * i = get(parsed->dom(), name))
+        if (auto i = parsed->atTopLevel(name))
             try {
                 return getString(*i);
             } catch (Error & e) {
@@ -37,7 +41,7 @@ getStringAttr(const StringMap & env, const StructuredAttrs * parsed, const std::
 static bool getBoolAttr(const StringMap & env, const StructuredAttrs * parsed, const std::string & name, bool def)
 {
     if (parsed) {
-        if (auto * i = get(parsed->dom(), name))
+        if (auto i = parsed->atTopLevel(name))
             try {
                 return getBoolean(*i);
             } catch (Error & e) {
@@ -55,7 +59,7 @@ static std::optional<StringSet>
 getStringSetAttr(const StringMap & env, const StructuredAttrs * parsed, const std::string & name)
 {
     if (parsed) {
-        if (auto * i = get(parsed->dom(), name))
+        if (auto i = parsed->atTopLevel(name))
             try {
                 return getStringSet(*i);
             } catch (Error & e) {
@@ -148,38 +152,34 @@ void elaborateLegacyOptions(
     };
 
     if (shouldWarn && parsed) {
-        auto & structuredAttrs = parsed->dom();
-
-        if (get(structuredAttrs, "allowedReferences")) {
+        if (parsed->atTopLevel("allowedReferences")) {
             warn(
                 "'structuredAttrs' disables the effect of the top-level attribute 'allowedReferences'; use 'outputChecks' instead");
         }
-        if (get(structuredAttrs, "allowedRequisites")) {
+        if (parsed->atTopLevel("allowedRequisites")) {
             warn(
                 "'structuredAttrs' disables the effect of the top-level attribute 'allowedRequisites'; use 'outputChecks' instead");
         }
-        if (get(structuredAttrs, "disallowedRequisites")) {
+        if (parsed->atTopLevel("disallowedRequisites")) {
             warn(
                 "'structuredAttrs' disables the effect of the top-level attribute 'disallowedRequisites'; use 'outputChecks' instead");
         }
-        if (get(structuredAttrs, "disallowedReferences")) {
+        if (parsed->atTopLevel("disallowedReferences")) {
             warn(
                 "'structuredAttrs' disables the effect of the top-level attribute 'disallowedReferences'; use 'outputChecks' instead");
         }
-        if (get(structuredAttrs, "maxSize")) {
+        if (parsed->atTopLevel("maxSize")) {
             warn(
                 "'structuredAttrs' disables the effect of the top-level attribute 'maxSize'; use 'outputChecks' instead");
         }
-        if (get(structuredAttrs, "maxClosureSize")) {
+        if (parsed->atTopLevel("maxClosureSize")) {
             warn(
                 "'structuredAttrs' disables the effect of the top-level attribute 'maxClosureSize'; use 'outputChecks' instead");
         }
     }
 
     if (parsed) {
-        auto & structuredAttrs = parsed->dom();
-
-        if (auto * outputChecks = get(structuredAttrs, "outputChecks")) {
+        if (auto outputChecks = parsed->atTopLevel("outputChecks")) {
             for (auto & [outputName, output_] : getObject(*outputChecks)) {
                 auto & output = getObject(output_);
 
@@ -236,7 +236,7 @@ void elaborateLegacyOptions(
             drv.options.allOutputChecks = std::move(checks);
     }
     if (parsed) {
-        if (auto * udr = get(parsed->dom(), "unsafeDiscardReferences")) {
+        if (auto udr = parsed->atTopLevel("unsafeDiscardReferences")) {
             try {
                 for (auto & [outputName, output] : getObject(*udr))
                     if (auto it = drv.outputs.find(outputName); it != drv.outputs.end())
@@ -263,7 +263,7 @@ void elaborateLegacyOptions(
         std::map<std::string, std::set<Input>, std::less<>> ret;
 
         if (parsed) {
-            auto * e = get(parsed->dom(), "exportReferencesGraph");
+            auto e = parsed->atTopLevel("exportReferencesGraph");
             if (!e)
                 return ret;
             if (!e->is_object()) {

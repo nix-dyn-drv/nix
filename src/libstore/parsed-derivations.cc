@@ -27,6 +27,168 @@ static bool lazyStructuredAttrs()
     return e;
 }
 
+/* `NIX_PROTO_SAX=2`: additionally answer top-level probes (`atTopLevel`) with a
+   raw-bytes scan instead of materializing the DOM. See the header comment. */
+static bool probeStructuredAttrs()
+{
+    static const bool e = getEnv("NIX_PROTO_SAX").value_or("") == "2";
+    return e;
+}
+
+/* Skip one JSON value starting at `i` (its first non-whitespace byte); return
+   the index one past its end, or nullopt on anything irregular. String/escape-
+   aware; tracks {}/[] depth; scalars run to the next delimiter. Structural
+   only — the matched slice is always handed to `nlohmann::json::parse`, so
+   value-level correctness never rests on this scan; a mis-skip surfaces as a
+   parse failure or an index inconsistency, both of which fall back to `dom()`.
+
+   Why hand-rolled rather than nlohmann SAX (measured, 2026-08-13): the winning
+   access pattern is ONE scan indexing every top-level key by byte range, with
+   per-probe slice parses. nlohmann's SAX interface exposes no byte offsets, so
+   its one-shot capture must either rescan per probe — measured at +14% on the
+   hermetic llc no-op (~14 probes x 1,775 drvs = ~1.1 GB rescanned), the exact
+   repeated-scan trap the file header records — or DOM-build every value, which
+   is `dom()` again. */
+static std::optional<size_t> skipJsonValue(std::string_view s, size_t i)
+{
+    auto skipString = [&](size_t j) -> std::optional<size_t> {
+        /* j points at the opening quote. */
+        for (++j; j < s.size(); ++j) {
+            if (s[j] == '\\') {
+                ++j; /* skip the escaped byte; \uXXXX's remaining bytes are plain */
+            } else if (s[j] == '"')
+                return j + 1;
+        }
+        return std::nullopt;
+    };
+    if (i >= s.size())
+        return std::nullopt;
+    char c = s[i];
+    if (c == '"')
+        return skipString(i);
+    if (c == '{' || c == '[') {
+        size_t depth = 0;
+        for (size_t j = i; j < s.size(); ++j) {
+            char d = s[j];
+            if (d == '"') {
+                auto e = skipString(j);
+                if (!e)
+                    return std::nullopt;
+                j = *e - 1;
+            } else if (d == '{' || d == '[')
+                ++depth;
+            else if (d == '}' || d == ']') {
+                if (depth == 0)
+                    return std::nullopt;
+                if (--depth == 0)
+                    return j + 1;
+            }
+        }
+        return std::nullopt;
+    }
+    /* number / true / false / null: run to the next delimiter. */
+    size_t j = i;
+    while (j < s.size() && s[j] != ',' && s[j] != '}' && s[j] != ']' && !strchr(" \t\n\r", s[j]))
+        ++j;
+    return j > i ? std::optional(j) : std::nullopt;
+}
+
+std::optional<nlohmann::json> StructuredAttrs::atTopLevel(std::string_view name) const
+{
+    auto viaDom = [&]() -> std::optional<nlohmann::json> {
+        auto & d = dom();
+        auto it = d.find(name);
+        if (it == d.end())
+            return std::nullopt;
+        return it->second;
+    };
+    if (materialized || !rawEncoded || !probeStructuredAttrs() || topIndexBad)
+        return viaDom();
+
+    if (!topIndex) {
+        /* One structural pass over the raw bytes, indexing every top-level
+           key. Keys containing an escape are stored raw and simply never
+           match a probe (probed names are plain ASCII identifiers); if such a
+           key were probed the miss falls through to the absent case, which is
+           wrong — so any escaped KEY marks the whole index bad instead. */
+        std::map<std::string, std::pair<size_t, size_t>, std::less<>> idx;
+        std::string_view s = *rawEncoded;
+        auto ws = [&](size_t i) {
+            while (i < s.size() && strchr(" \t\n\r", s[i]))
+                ++i;
+            return i;
+        };
+        bool bad = false;
+        size_t i = ws(0);
+        if (i >= s.size() || s[i] != '{')
+            bad = true;
+        else {
+            i = ws(i + 1);
+            if (i < s.size() && s[i] == '}')
+                ; /* empty object: valid, empty index */
+            else
+                while (true) {
+                    if (i >= s.size() || s[i] != '"') {
+                        bad = true;
+                        break;
+                    }
+                    size_t keyStart = i + 1, k = keyStart;
+                    while (k < s.size() && s[k] != '"') {
+                        if (s[k] == '\\') {
+                            bad = true;
+                            break;
+                        }
+                        ++k;
+                    }
+                    if (bad || k >= s.size()) {
+                        bad = true;
+                        break;
+                    }
+                    std::string key{s.substr(keyStart, k - keyStart)};
+                    i = ws(k + 1);
+                    if (i >= s.size() || s[i] != ':') {
+                        bad = true;
+                        break;
+                    }
+                    i = ws(i + 1);
+                    auto end = skipJsonValue(s, i);
+                    if (!end) {
+                        bad = true;
+                        break;
+                    }
+                    idx.emplace(std::move(key), std::pair{i, *end});
+                    i = ws(*end);
+                    if (i < s.size() && s[i] == ',') {
+                        i = ws(i + 1);
+                        continue;
+                    }
+                    if (i < s.size() && s[i] == '}')
+                        break;
+                    bad = true;
+                    break;
+                }
+        }
+        if (bad) {
+            topIndexBad = true;
+            return viaDom();
+        }
+        topIndex = std::move(idx);
+    }
+
+    auto it = topIndex->find(name);
+    if (it == topIndex->end())
+        return std::nullopt; /* clean index, key absent: definitive */
+    auto [start, end] = it->second;
+    try {
+        return nlohmann::json::parse(std::string_view(*rawEncoded).substr(start, end - start));
+    } catch (...) {
+        /* A slice that does not parse means the index mis-skipped: distrust
+           it entirely from now on. */
+        topIndexBad = true;
+        return viaDom();
+    }
+}
+
 StructuredAttrs StructuredAttrs::parse(std::string_view encoded)
 {
     try {
